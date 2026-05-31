@@ -7,9 +7,8 @@ from training.logging import (
 )
 from models.jepa.utils import repeat_interleave_batch, apply_masks
 from models.jepa.collator import MaskCollator
-from training.transforms import build_ssl_transform
-from dataset.nct_crc import make_nct_crc
-from models.jepa.linear_probe import LinearProbe
+from dataset.crc_loader import make_crc_ssl_and_probe_loaders
+from models.jepa.linear_probe import train_and_eval_linear_probe
 
 import numpy as np
 import torch
@@ -20,6 +19,9 @@ import os
 import yaml
 import copy
 import torch.nn.functional as F
+import csv
+import pprint
+from tqdm.auto import tqdm
 
 # --
 log_timings = True
@@ -36,13 +38,135 @@ logging.basicConfig(stream=sys.stdout, level=logging.INFO)
 logger = logging.getLogger()
 
 
+def compute_macro_f1_and_balanced_accuracy(
+    preds: torch.Tensor,
+    labels: torch.Tensor,
+    num_classes: int,
+):
+    preds = preds.cpu()
+    labels = labels.cpu()
+
+    f1s = []
+    recalls = []
+
+    for c in range(num_classes):
+        pred_c = preds == c
+        label_c = labels == c
+
+        tp = (pred_c & label_c).sum().item()
+        fp = (pred_c & (~label_c)).sum().item()
+        fn = ((~pred_c) & label_c).sum().item()
+        support = label_c.sum().item()
+
+        if support == 0:
+            continue
+
+        precision = tp / (tp + fp + 1e-12)
+        recall = tp / (tp + fn + 1e-12)
+
+        f1 = 2.0 * precision * recall / (precision + recall + 1e-12)
+
+        f1s.append(f1)
+        recalls.append(recall)
+
+    macro_f1 = float(np.mean(f1s)) if len(f1s) > 0 else 0.0
+    balanced_acc = float(np.mean(recalls)) if len(recalls) > 0 else 0.0
+
+    return macro_f1, balanced_acc
+
+
+def append_epoch_metrics_csv(path: str, row: dict):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+
+    fieldnames = [
+        "epoch",
+        "train_ssl_loss",
+        "val_ssl_loss_nct",
+        "val_ssl_loss_tcga",
+        "val_ssl_loss_combined",
+        "probe_macro_f1",
+        "probe_balanced_acc",
+        "probe_acc",
+        "probe_loss",
+    ]
+
+    file_exists = os.path.exists(path)
+
+    with open(path, "a", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=fieldnames)
+
+        if not file_exists:
+            writer.writeheader()
+
+        clean_row = {k: row.get(k, "") for k in fieldnames}
+        writer.writerow(clean_row)
+
+
+# --------------------------------------------------
+# SSL validation
+# --------------------------------------------------
+@torch.no_grad()
+def evaluate_ssl_loss(
+    encoder,
+    predictor,
+    target_encoder,
+    loader,
+    device,
+    use_bfloat16: bool,
+):
+    encoder.eval()
+    predictor.eval()
+    target_encoder.eval()
+
+    total_loss = 0.0
+    total_images = 0
+
+    autocast_device = "cuda" if device.type == "cuda" else "cpu"
+
+    for imgs, masks_enc, masks_pred in loader:
+        imgs = imgs.to(device, non_blocking=True)
+
+        masks_enc = [
+            m.to(device, non_blocking=True) for m in masks_enc
+        ]
+
+        masks_pred = [
+            m.to(device, non_blocking=True) for m in masks_pred
+        ]
+
+        with torch.amp.autocast(
+            device_type=autocast_device,
+            dtype=torch.bfloat16,
+            enabled=use_bfloat16,
+        ):
+            h = target_encoder(imgs)
+            h = F.layer_norm(h, (h.size(-1),))
+
+            B = len(h)
+
+            h = apply_masks(h, masks_pred)
+            h = repeat_interleave_batch(h, B, repeat=len(masks_enc))
+
+            z = encoder(imgs, masks_enc)
+            z = predictor(z, masks_enc, masks_pred)
+
+            loss = F.smooth_l1_loss(z, h)
+
+        bs = imgs.size(0)
+
+        total_loss += float(loss.item()) * bs
+        total_images += bs
+
+    avg_loss = total_loss / max(total_images, 1)
+
+    return avg_loss, total_images
+
 def pretrain(args, resume_preempt=False):
     
     use_bfloat16 = args['meta']['use_bfloat16']
     model_name = args['meta']['model_name']
     load_model = args['meta']['load_checkpoint'] or resume_preempt
     r_file = args['meta']['read_checkpoint']
-    copy_data = args['meta']['copy_data']
     pred_depth = args['meta']['pred_depth']
     pred_emb_dim = args['meta']['pred_emb_dim']
 
@@ -52,55 +176,57 @@ def pretrain(args, resume_preempt=False):
         device = torch.device('cuda:0')
         torch.cuda.set_device(device)
 
-    # -- DATA
-    use_gaussian_blur = args['data']['use_gaussian_blur']
-    use_horizontal_flip = args['data']['use_horizontal_flip']
-    use_color_distortion = args['data']['use_color_distortion']
-    color_jitter = args['data']['color_jitter_strength']
-    # --
-    batch_size = args['data']['batch_size']
-    pin_mem = args['data']['pin_mem']
-    num_workers = args['data']['num_workers']
-    root_path = args['data']['root_path']
-    image_folder = args['data']['image_folder']
-    crop_size = args['data']['crop_size']
-    crop_scale = args['data']['crop_scale']
-    # --
+    # --------------------------------------------------
+    # Data config
+    # --------------------------------------------------
+    batch_size = args["data"]["batch_size"]
+    pin_mem = args["data"]["pin_mem"]
+    num_workers = args["data"]["num_workers"]
+    crop_size = args["data"]["crop_size"]
 
-    # -- MASK
-    allow_overlap = args['mask']['allow_overlap']  # whether to allow overlap b/w context and target blocks
-    patch_size = args['mask']['patch_size']  # patch-size for model training
-    num_enc_masks = args['mask']['num_enc_masks']  # number of context blocks
-    min_keep = args['mask']['min_keep']  # min number of patches in context block
-    enc_mask_scale = args['mask']['enc_mask_scale']  # scale of context blocks
-    num_pred_masks = args['mask']['num_pred_masks']  # number of target blocks
-    pred_mask_scale = args['mask']['pred_mask_scale']  # scale of target blocks
-    aspect_ratio = args['mask']['aspect_ratio']  # aspect ratio of target blocks
-    # --
+    # --------------------------------------------------
+    # Mask config
+    # --------------------------------------------------
+    allow_overlap = args["mask"]["allow_overlap"]
+    patch_size = args["mask"]["patch_size"]
+    num_enc_masks = args["mask"]["num_enc_masks"]
+    min_keep = args["mask"]["min_keep"]
+    enc_mask_scale = args["mask"]["enc_mask_scale"]
+    num_pred_masks = args["mask"]["num_pred_masks"]
+    pred_mask_scale = args["mask"]["pred_mask_scale"]
+    aspect_ratio = args["mask"]["aspect_ratio"]
 
-    # -- OPTIMIZATION
-    ema = args['optimization']['ema']
-    ipe_scale = args['optimization']['ipe_scale']  # scheduler scale factor (def: 1.0)
-    wd = float(args['optimization']['weight_decay'])
-    final_wd = float(args['optimization']['final_weight_decay'])
-    num_epochs = args['optimization']['epochs']
-    warmup = args['optimization']['warmup']
-    start_lr = args['optimization']['start_lr']
-    lr = args['optimization']['lr']
-    final_lr = args['optimization']['final_lr']
+    # --------------------------------------------------
+    # Optimization config
+    # --------------------------------------------------
+    ema = args["optimization"]["ema"]
+    ipe_scale = args["optimization"]["ipe_scale"]
+    wd = float(args["optimization"]["weight_decay"])
+    final_wd = float(args["optimization"]["final_weight_decay"])
+    num_epochs = args["optimization"]["epochs"]
+    warmup = args["optimization"]["warmup"]
+    start_lr = args["optimization"]["start_lr"]
+    lr = args["optimization"]["lr"]
+    final_lr = args["optimization"]["final_lr"]
 
-    # -- LOGGING
-    folder = args['logging']['folder']
-    tag = args['logging']['write_tag']
+    # --------------------------------------------------
+    # Logging paths
+    # --------------------------------------------------
+    folder = args["logging"]["folder"]
+    tag = args["logging"]["write_tag"]
 
     dump = os.path.join(folder, 'params-ijepa.yaml')
     with open(dump, 'w') as f:
         yaml.dump(args, f)
 
     # -- log/checkpointing paths
-    log_file = os.path.join(folder, f'{tag}.csv')
-    save_path = os.path.join(folder, f'{tag}' + '-ep{epoch}.pth.tar')
-    latest_path = os.path.join(folder, f'{tag}-latest.pth.tar')
+    log_file = os.path.join(folder, f"{tag}.csv")
+    epoch_log_file = os.path.join(folder, f"{tag}-epoch-metrics.csv")
+
+    save_path = os.path.join(folder, f"{tag}" + "-ep{epoch}.pt")
+    latest_path = os.path.join(folder, f"{tag}-latest.pt")
+    best_probe_path = os.path.join(folder, f"{tag}-best-probe.pt")
+
     load_path = None
     if load_model:
         load_path = os.path.join(folder, r_file) if r_file is not None else latest_path
@@ -123,13 +249,8 @@ def pretrain(args, resume_preempt=False):
         model_name=model_name)
     target_encoder = copy.deepcopy(encoder)
 
-    num_classes = args['data'].get('num_classes', 2)  # change for your dataset
-    feat_dim = encoder.embed_dim  # ViT output dim
-
-    linear_probe = LinearProbe(feat_dim, num_classes).to(device)
-    probe_opt = torch.optim.AdamW(linear_probe.parameters(), lr=1e-3)
-
-    probe_loss_fn = nn.CrossEntropyLoss()
+    for p in target_encoder.parameters():
+        p.requires_grad = False
 
     mask_collator = MaskCollator(
         input_size=crop_size,
@@ -142,12 +263,27 @@ def pretrain(args, resume_preempt=False):
         allow_overlap=allow_overlap,
         min_keep=min_keep)
 
-    train_loader, eval_loader = make_nct_crc(
-        args=args, 
-        collator=mask_collator, 
+    # --------------------------------------------------
+    # Loaders
+    # --------------------------------------------------
+    (
+        train_loader,
+        ssl_val_loaders,
+        probe_train_loader,
+        probe_test_loader,
+        class_names,
+        loader_summaries,
+    ) = make_crc_ssl_and_probe_loaders(
+        args=args,
+        collator=mask_collator,
         num_workers=num_workers,
-        pin_mem=pin_mem
+        pin_mem=pin_mem,
     )
+    logger.info("Loader summaries:")
+    logger.info(pprint.pformat(loader_summaries))
+
+    num_classes = len(class_names)
+
     ipe = len(train_loader)
 
     optimizer, scaler, scheduler, wd_scheduler = init_opt(
@@ -164,9 +300,6 @@ def pretrain(args, resume_preempt=False):
         ipe_scale=ipe_scale,
         use_bfloat16=use_bfloat16
     )
-
-    for p in target_encoder.parameters():
-        p.requires_grad = False
 
     # -- momentum schedule
     momentum_scheduler = (ema[0] + i*(ema[1]-ema[0])/(ipe*num_epochs*ipe_scale)
@@ -189,32 +322,62 @@ def pretrain(args, resume_preempt=False):
             next(momentum_scheduler)
             mask_collator.step()
 
-    def save_checkpoint(epoch):
+    best_probe_macro_f1 = -1.0
+
+    def save_checkpoint(epoch, extra: dict | None = None, is_best_probe: bool = False):
         save_dict = {
-            'encoder': encoder.state_dict(),
-            'predictor': predictor.state_dict(),
-            'target_encoder': target_encoder.state_dict(),
-            'opt': optimizer.state_dict(),
-            'scaler': None if scaler is None else scaler.state_dict(),
-            'epoch': epoch,
-            'loss': loss_meter.avg,
-            'batch_size': batch_size,
-            'lr': lr
+            "encoder": encoder.state_dict(),
+            "predictor": predictor.state_dict(),
+            "target_encoder": target_encoder.state_dict(),
+            "opt": optimizer.state_dict(),
+            "scaler": None if scaler is None else scaler.state_dict(),
+            "epoch": epoch,
+            "batch_size": batch_size,
+            "lr": lr,
+            "class_names": class_names,
+            "extra": extra or {},
         }
        
         torch.save(save_dict, latest_path)
-        if (epoch + 1) % checkpoint_freq == 0:
-            torch.save(save_dict, save_path.format(epoch=f'{epoch + 1}'))
+
+        if epoch % checkpoint_freq == 0:
+            torch.save(save_dict, save_path.format(epoch=f"{epoch}"))
+
+        if is_best_probe:
+            torch.save(save_dict, best_probe_path)
+    
+    # --------------------------------------------------
+    # Training loop
+    # --------------------------------------------------
+    probe_every = args.get("linear_probe", {}).get("every_n_epochs", 10)
+    run_probe_at_last_epoch = args.get("linear_probe", {}).get("run_at_last_epoch", True)
+    enable_linear_probe = args.get("linear_probe", {}).get("enabled", True)
+
+    autocast_device = "cuda" if device.type == "cuda" else "cpu"
 
     for epoch in range(start_epoch, num_epochs):
-        logger.info('Epoch %d' % (epoch + 1))
+        epoch_id = epoch + 1
+
+        logger.info(f"Epoch {epoch_id}")
+
+        encoder.train()
+        predictor.train()
+        target_encoder.eval() 
 
         loss_meter = AverageMeter()
         maskA_meter = AverageMeter()
         maskB_meter = AverageMeter()
         time_meter = AverageMeter()
 
-        for itr, (imgs, masks_enc, masks_pred) in enumerate(train_loader):
+        pbar = tqdm(
+            enumerate(train_loader),
+            total=ipe,
+            desc=f"Epoch {epoch_id}/{num_epochs}",
+            dynamic_ncols=True,
+            leave=True,
+        )
+
+        for itr, (imgs, masks_enc, masks_pred) in pbar:
 
             def load_imgs():
                 imgs_cuda = imgs.to(device, non_blocking=True)
@@ -276,39 +439,238 @@ def pretrain(args, resume_preempt=False):
                     for param_q, param_k in zip(encoder.parameters(), target_encoder.parameters()):
                         param_k.data.mul_(m).add_((1.-m) * param_q.detach().data)
 
-                return (float(loss), _new_lr, _new_wd, grad_stats)
+                return (loss.detach().item(), _new_lr, _new_wd, grad_stats)
             (loss, _new_lr, _new_wd, grad_stats), etime = gpu_timer(train_step)
             loss_meter.update(loss)
             time_meter.update(etime)
 
+            if device.type == "cuda":
+                mem_mb = torch.cuda.max_memory_allocated() / 1024.0**2
+            else:
+                mem_mb = 0.0
+
+            pbar.set_postfix({
+                "loss": f"{loss_meter.avg:.4f}",
+                "lr": f"{_new_lr:.2e}",
+                "wd": f"{_new_wd:.2e}",
+                "maskA": f"{maskA_meter.avg:.1f}",
+                "maskB": f"{maskB_meter.avg:.1f}",
+                "mem": f"{mem_mb:.0f}MB",
+            })
+
             def log_stats():
+                epoch_progress = 100.0 * (itr + 1) / ipe
+
+                global_step = epoch * ipe + itr + 1
+                total_steps = num_epochs * ipe
+                global_progress = 100.0 * global_step / total_steps
+
                 csv_logger.log(epoch + 1, itr, loss, maskA_meter.val, maskB_meter.val, etime)
                 if (itr % log_freq == 0) or np.isnan(loss) or np.isinf(loss):
-                    logger.info('[%d, %5d] loss: %.3f '
-                                'masks: %.1f %.1f '
-                                '[wd: %.2e] [lr: %.2e] '
-                                '[mem: %.2e] '
-                                '(%.1f ms)'
-                                % (epoch + 1, itr,
-                                   loss_meter.avg,
-                                   maskA_meter.avg,
-                                   maskB_meter.avg,
-                                   _new_wd,
-                                   _new_lr,
-                                   torch.cuda.max_memory_allocated() / 1024.**2,
-                                   time_meter.avg))
+                    tqdm.write(
+                        '[ep %d | %6.2f%% | total %6.2f%% | %5d/%5d] loss: %.3f '
+                        'masks: %.1f %.1f '
+                        '[wd: %.2e] [lr: %.2e] '
+                        '[mem: %.2f MB] '
+                        '(%.1f ms)'
+                        % (
+                            epoch + 1,
+                            epoch_progress,
+                            global_progress,
+                            itr + 1,
+                            ipe,
+                            loss_meter.avg,
+                            maskA_meter.avg,
+                            maskB_meter.avg,
+                            _new_wd,
+                            _new_lr,
+                            mem_mb,
+                            time_meter.avg,
+                        )
+                    )
                     
                     if grad_stats is not None:
-                        logger.info('[%d, %5d] grad_stats: [%.2e %.2e] (%.2e, %.2e)'
-                                    % (epoch + 1, itr,
-                                       grad_stats.first_layer,
-                                       grad_stats.last_layer,
-                                       grad_stats.min,
-                                       grad_stats.max))
-                        
+                        tqdm.write(
+                            '[ep %d | %6.2f%% | total %6.2f%% | %5d/%5d] '
+                            'grad_stats: [%.2e %.2e] (%.2e, %.2e)'
+                            % (
+                                epoch + 1,
+                                epoch_progress,
+                                global_progress,
+                                itr + 1,
+                                ipe,
+                                grad_stats.first_layer,
+                                grad_stats.last_layer,
+                                grad_stats.min,
+                                grad_stats.max,
+                            )
+                        )
+                                    
             log_stats()
 
             assert not np.isnan(loss), 'loss is nan'
 
-        logger.info('avg. loss %.3f' % loss_meter.avg)
-        save_checkpoint(epoch+1)
+        train_ssl_loss = loss_meter.avg
+
+        logger.info(f"Epoch {epoch_id} train_ssl_loss={train_ssl_loss:.4f}")
+
+        # --------------------------------------------------
+        # SSL validation
+        # --------------------------------------------------
+        pretrain_dataset = args["data"].get("pretrain_dataset", "nct_tcga").lower()
+
+        val_ssl_loss_nct = None
+        val_ssl_loss_tcga = None
+        val_ssl_loss_combined = None
+
+        nct_val_count = 0
+        tcga_val_count = 0
+
+
+        def fmt_loss(x):
+            return "NA" if x is None else f"{x:.4f}"
+
+        if pretrain_dataset == "nct":
+            val_ssl_loss_nct, nct_val_count = evaluate_ssl_loss(
+                encoder=encoder,
+                predictor=predictor,
+                target_encoder=target_encoder,
+                loader=ssl_val_loaders["nct"],
+                device=device,
+                use_bfloat16=use_bfloat16,
+            )
+
+            val_ssl_loss_combined = val_ssl_loss_nct
+
+            logger.info(
+                f"SSL validation | "
+                f"NCT={fmt_loss(val_ssl_loss_nct)}"
+            )
+
+        elif pretrain_dataset == "tcga":
+            val_ssl_loss_tcga, tcga_val_count = evaluate_ssl_loss(
+                encoder=encoder,
+                predictor=predictor,
+                target_encoder=target_encoder,
+                loader=ssl_val_loaders["tcga"],
+                device=device,
+                use_bfloat16=use_bfloat16,
+            )
+
+            val_ssl_loss_combined = val_ssl_loss_tcga
+
+            logger.info(
+                f"SSL validation | "
+                f"TCGA={fmt_loss(val_ssl_loss_tcga)}"
+            )
+
+        elif pretrain_dataset == "nct_tcga":
+            val_ssl_loss_nct, nct_val_count = evaluate_ssl_loss(
+                encoder=encoder,
+                predictor=predictor,
+                target_encoder=target_encoder,
+                loader=ssl_val_loaders["nct"],
+                device=device,
+                use_bfloat16=use_bfloat16,
+            )
+
+            val_ssl_loss_tcga, tcga_val_count = evaluate_ssl_loss(
+                encoder=encoder,
+                predictor=predictor,
+                target_encoder=target_encoder,
+                loader=ssl_val_loaders["tcga"],
+                device=device,
+                use_bfloat16=use_bfloat16,
+            )
+
+            val_ssl_loss_combined = (
+                val_ssl_loss_nct * nct_val_count
+                + val_ssl_loss_tcga * tcga_val_count
+            ) / max(nct_val_count + tcga_val_count, 1)
+
+            logger.info(
+                f"SSL validation | "
+                f"NCT={fmt_loss(val_ssl_loss_nct)} | "
+                f"TCGA={fmt_loss(val_ssl_loss_tcga)} | "
+                f"combined={fmt_loss(val_ssl_loss_combined)}"
+            )
+
+        else:
+            raise ValueError(f"Unknown pretrain_dataset: {pretrain_dataset}")
+
+        # --------------------------------------------------
+        # Periodic linear probe
+        # --------------------------------------------------
+        probe_result = {
+            "probe_macro_f1": "",
+            "probe_balanced_acc": "",
+            "probe_acc": "",
+            "probe_loss": "",
+        }
+
+        should_run_probe = False
+
+        if enable_linear_probe and probe_every > 0:
+            if epoch_id % probe_every == 0:
+                should_run_probe = True
+
+            if run_probe_at_last_epoch and epoch_id == num_epochs:
+                should_run_probe = True
+
+        if should_run_probe:
+            probe_result = train_and_eval_linear_probe(
+                encoder=encoder,
+                probe_train_loader=probe_train_loader,
+                probe_test_loader=probe_test_loader,
+                num_classes=num_classes,
+                device=device,
+                args=args,
+                logger=logger,
+            )
+
+        # --------------------------------------------------
+        # Epoch metrics CSV
+        # --------------------------------------------------
+        epoch_metrics = {
+            "epoch": epoch_id,
+            "train_ssl_loss": train_ssl_loss,
+            **probe_result,
+        }
+
+        if pretrain_dataset == "nct":
+            epoch_metrics.update({
+                "val_ssl_loss_nct": val_ssl_loss_nct,
+            })
+
+        elif pretrain_dataset == "tcga":
+            epoch_metrics.update({
+                "val_ssl_loss_tcga": val_ssl_loss_tcga,
+            })
+
+        elif pretrain_dataset == "nct_tcga":
+            epoch_metrics.update({
+                "val_ssl_loss_nct": val_ssl_loss_nct,
+                "val_ssl_loss_tcga": val_ssl_loss_tcga,
+                "val_ssl_loss_combined": val_ssl_loss_combined,
+            })
+
+        else:
+            raise ValueError(f"Unknown pretrain_dataset: {pretrain_dataset}")
+
+        append_epoch_metrics_csv(epoch_log_file, epoch_metrics)
+
+        # --------------------------------------------------
+        # Save checkpoint
+        # --------------------------------------------------
+        is_best_probe = False
+
+        if isinstance(probe_result.get("probe_macro_f1"), float):
+            if probe_result["probe_macro_f1"] > best_probe_macro_f1:
+                best_probe_macro_f1 = probe_result["probe_macro_f1"]
+                is_best_probe = True
+
+        save_checkpoint(
+            epoch=epoch_id,
+            extra=epoch_metrics,
+            is_best_probe=is_best_probe,
+        )
