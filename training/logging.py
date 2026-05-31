@@ -4,7 +4,13 @@
 # This source code is licensed under the license found in the
 # LICENSE file in the root directory of this source tree.
 #
+from __future__ import annotations
 
+import logging
+import os
+import sys
+from pathlib import Path
+from typing import Any, Dict, Optional
 import torch
 
 
@@ -90,14 +96,6 @@ def grad_logger(named_params):
     if stats.first_layer is None or stats.last_layer is None:
         stats.first_layer = stats.last_layer = 0.
     return stats
-
-from __future__ import annotations
-
-import logging
-import os
-import sys
-from pathlib import Path
-from typing import Any, Dict, Optional
 
 
 class Logger:

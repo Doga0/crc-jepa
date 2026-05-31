@@ -148,59 +148,138 @@ class MultiCropTransform:
 
 
 def build_ssl_transform(cfg: dict, mode: str = "jepa") -> T.Compose:
-    """Build the augmentation pipeline from a config dictionary.
-
-    Args:
-        cfg:  ``augmentation`` sub-dictionary from the YAML config.
-        mode: One of ``"jepa"`` | ``"mae"`` (single-view) or ``"dino"``
-              (multi-crop via :class:`MultiCropTransform`).
-
-    Returns:
-        A ``torchvision.transforms.Compose`` object (or
-        :class:`MultiCropTransform` for DINO).
     """
-    aug = cfg.get("augmentation", cfg)
-    mean = aug.get("normalize", {}).get("mean", [0.7008, 0.5384, 0.6916])
-    std  = aug.get("normalize", {}).get("std",  [0.2350, 0.2774, 0.2128])
-    normalize = T.Normalize(mean=mean, std=std)
+    Build SSL / eval transforms.
+    """
 
-    color_cfg = aug.get("color_jitter", {})
-    color_jitter = T.ColorJitter(
-        brightness=color_cfg.get("brightness", 0.4),
-        contrast=color_cfg.get("contrast", 0.4),
-        saturation=color_cfg.get("saturation", 0.2),
-        hue=color_cfg.get("hue", 0.1),
+    data_cfg = cfg.get("data", {})
+    aug = cfg.get("augmentation", {})
+
+    # --------------------------------------------------
+    # Image size
+    # --------------------------------------------------
+    image_size = (
+        data_cfg.get("image_size")
+        or data_cfg.get("crop_size")
+        or aug.get("image_size")
+        or 224
     )
 
-    stain_cfg = aug.get("stain_jitter", {})
-    stain_jitter = StainJitter(
-        sigma1=stain_cfg.get("sigma1", 0.2),
-        sigma2=stain_cfg.get("sigma2", 0.2),
-        prob=stain_cfg.get("prob", 0.5),
-    ) if stain_cfg.get("enabled", True) else None
+    # --------------------------------------------------
+    # Normalization
+    # --------------------------------------------------
+    normalize_cfg = aug.get("normalize", {})
+    mean = normalize_cfg.get("mean", [0.7008, 0.5384, 0.6916])
+    std = normalize_cfg.get("std", [0.2350, 0.2774, 0.2128])
+    normalize = T.Normalize(mean=mean, std=std)
 
-    base_augs: list = []
-    if aug.get("horizontal_flip", True):
+    # Eval transform
+    if mode in {"eval", "linear_probe", "test", "val"}:
+        return T.Compose([
+            T.Resize(image_size),
+            T.CenterCrop(image_size),
+            T.ToTensor(),
+            normalize,
+        ])
+
+    # Crop config
+    crop_cfg = aug.get("random_resized_crop", {})
+
+    scale = tuple(
+        crop_cfg.get(
+            "scale",
+            data_cfg.get("crop_scale", [0.3, 1.0]),
+        )
+    )
+
+    ratio = tuple(
+        crop_cfg.get(
+            "ratio",
+            [0.75, 1.33],
+        )
+    )
+
+    # Augment config
+    horizontal_flip = aug.get(
+        "horizontal_flip",
+        data_cfg.get("use_horizontal_flip", True),
+    )
+
+    vertical_flip = aug.get(
+        "vertical_flip",
+        data_cfg.get("use_vertical_flip", True),
+    )
+
+    use_color_distortion = data_cfg.get("use_color_distortion", False)
+
+    color_cfg = aug.get("color_jitter", {})
+    color_enabled = color_cfg.get("enabled", use_color_distortion)
+
+    color_strength = data_cfg.get("color_jitter_strength", 0.0)
+
+    color_jitter = T.ColorJitter(
+        brightness=color_cfg.get("brightness", 0.4 * color_strength if color_strength > 0 else 0.4),
+        contrast=color_cfg.get("contrast", 0.4 * color_strength if color_strength > 0 else 0.4),
+        saturation=color_cfg.get("saturation", 0.2 * color_strength if color_strength > 0 else 0.2),
+        hue=color_cfg.get("hue", 0.1 * color_strength if color_strength > 0 else 0.1),
+    )
+
+    use_gaussian_blur = data_cfg.get("use_gaussian_blur", False)
+    gaussian_cfg = aug.get("gaussian_blur", {})
+    gaussian_enabled = gaussian_cfg.get("enabled", use_gaussian_blur)
+    gaussian_prob = gaussian_cfg.get("prob", 0.5)
+
+    stain_cfg = aug.get("stain_jitter", {})
+    stain_enabled = stain_cfg.get("enabled", False)
+
+    stain_jitter = None
+    if stain_enabled:
+        stain_jitter = StainJitter(
+            sigma1=stain_cfg.get("sigma1", 0.2),
+            sigma2=stain_cfg.get("sigma2", 0.2),
+            prob=stain_cfg.get("prob", 0.5),
+        )
+
+    grayscale_cfg = aug.get("grayscale", {})
+    grayscale_prob = grayscale_cfg.get("prob", 0.0)
+
+    base_augs = []
+
+    if horizontal_flip:
         base_augs.append(T.RandomHorizontalFlip())
-    if aug.get("vertical_flip", True):
+
+    if vertical_flip:
         base_augs.append(T.RandomVerticalFlip())
+
     if stain_jitter is not None:
         base_augs.append(stain_jitter)
-    if color_cfg.get("enabled", True):
-        base_augs.append(T.RandomApply([color_jitter], p=color_cfg.get("prob", 0.8)))
-    if aug.get("grayscale", {}).get("prob", 0.2) > 0:
-        base_augs.append(T.RandomGrayscale(p=aug["grayscale"]["prob"]))
 
-    image_size = cfg.get("data", cfg).get("image_size", 96)
-    crop_cfg   = aug.get("random_resized_crop", {})
-    scale      = tuple(crop_cfg.get("scale", [0.4, 1.0]))
-    ratio      = tuple(crop_cfg.get("ratio", [0.75, 1.33]))
+    if color_enabled:
+        base_augs.append(
+            T.RandomApply(
+                [color_jitter],
+                p=color_cfg.get("prob", 0.8),
+            )
+        )
 
+    if grayscale_prob > 0:
+        base_augs.append(T.RandomGrayscale(p=grayscale_prob))
+
+    if gaussian_enabled:
+        base_augs.append(
+            T.RandomApply(
+                [T.GaussianBlur(kernel_size=9, sigma=(0.1, 2.0))],
+                p=gaussian_prob,
+            )
+        )
+
+    # DINO multi-crop
     if mode == "dino":
-        local_size = aug.get("local_crop_size", 32)
+        local_size = aug.get("local_crop_size", 96)
+
         return MultiCropTransform(
             global_size=image_size,
-            global_scale=tuple(aug.get("global_crops_scale", [0.4, 1.0])),
+            global_scale=tuple(aug.get("global_crops_scale", list(scale))),
             local_size=local_size,
             local_scale=tuple(aug.get("local_crops_scale", [0.05, 0.4])),
             num_local_crops=aug.get("num_local_crops", 8),
@@ -210,14 +289,13 @@ def build_ssl_transform(cfg: dict, mode: str = "jepa") -> T.Compose:
             local_blur_prob=aug.get("gaussian_blur", {}).get("local_prob", 0.5),
         )
 
-    # Single-view pipeline (JEPA / MAE)
-    pipeline = [
+    # JEPA / MAE single-view
+    return T.Compose([
         T.RandomResizedCrop(image_size, scale=scale, ratio=ratio),
         *base_augs,
         T.ToTensor(),
         normalize,
-    ]
-    return T.Compose(pipeline)
+    ])
 
 
 def build_eval_transform(image_size: int, mean: List[float], std: List[float]) -> T.Compose:

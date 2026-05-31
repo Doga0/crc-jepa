@@ -115,8 +115,35 @@ class MaskCollator(object):
         '''
         B = len(batch)
 
-        collated_batch = torch.utils.data.default_collate(batch)
+        imgs = []
 
+        for sample in batch:
+            if isinstance(sample, dict):
+                if "views" in sample:
+                    img = sample["views"]
+                elif "image" in sample:
+                    img = sample["image"]
+                else:
+                    raise KeyError(
+                        f"MaskCollator expected sample key 'views' or 'image', "
+                        f"but got keys: {list(sample.keys())}"
+                    )
+            else:
+                img = sample
+
+            if isinstance(img, (list, tuple)):
+                if len(img) == 1:
+                    img = img[0]
+                else:
+                    raise TypeError(
+                        "MaskCollator received multiple views. "
+                        "I-JEPA pretraining expects single-view tensors."
+                    )
+
+            imgs.append(img)
+
+        collated_batch = torch.utils.data.default_collate(imgs)
+        
         seed = self.step()
         g = torch.Generator()
         g.manual_seed(seed)

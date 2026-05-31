@@ -4,7 +4,7 @@ import os
 import pprint
 import yaml
 
-from training import main as app_main
+from training.pretrain import pretrain as app_main
 
 
 def parse_args():
