@@ -1,45 +1,110 @@
 from __future__ import annotations
 
-import time
-from pathlib import Path
-from typing import Optional, Tuple
+from typing import Any, Dict, Optional, Tuple
 
+import numpy as np
 import torch
 import torch.nn as nn
+from torch.utils.data import DataLoader, TensorDataset
 from torch.optim import AdamW
-from torch.utils.data import DataLoader
-import torch.nn.functional as F
-from torch.amp import autocast
 
-from evaluation.metrics import accuracy, auroc
-from training.logging import Logger
 from models.jepa.utils import trunc_normal_
 
 
 class LinearProbe(nn.Module):
-    """Single linear layer classifier on top of frozen features.
+    """
+    Single linear classification head on top of frozen encoder features.
 
-    Args:
-        in_dim:      Input feature dimension (encoder output dimension).
-        num_classes: Number of target classes.
+    Input:
+        features: [B, D]
+
+    Output:
+        logits: [B, num_classes]
     """
 
     def __init__(self, in_dim: int, num_classes: int) -> None:
         super().__init__()
+
         self.linear = nn.Linear(in_dim, num_classes)
+
         trunc_normal_(self.linear.weight, std=0.01)
         nn.init.zeros_(self.linear.bias)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """Compute logits from pre-extracted features.
-
-        Args:
-            x: Float tensor of shape ``(B, D)``.
-
-        Returns:
-            Logit tensor of shape ``(B, num_classes)``.
-        """
         return self.linear(x)
+
+
+def unpack_labeled_batch(batch: Any) -> Tuple[torch.Tensor, torch.Tensor]:
+    """
+    Supports both dataloader formats:
+
+    1. Dict format:
+        {
+            "image": image_tensor,
+            "label": label_tensor
+        }
+
+    2. Tuple format:
+        images, labels
+    """
+
+    if isinstance(batch, dict):
+        return batch["image"], batch["label"]
+
+    if isinstance(batch, (tuple, list)) and len(batch) >= 2:
+        return batch[0], batch[1]
+
+    raise TypeError(
+        "Unsupported labeled batch format. "
+        "Expected dict with keys ['image', 'label'] or tuple(images, labels)."
+    )
+
+
+def compute_macro_f1_and_balanced_accuracy(
+    preds: torch.Tensor,
+    labels: torch.Tensor,
+    num_classes: int,
+) -> Tuple[float, float]:
+    """
+    Computes:
+        - macro F1
+        - balanced accuracy
+
+    Does not require sklearn.
+    """
+
+    preds = preds.cpu()
+    labels = labels.cpu()
+
+    f1s = []
+    recalls = []
+
+    for c in range(num_classes):
+        pred_c = preds == c
+        label_c = labels == c
+
+        support = label_c.sum().item()
+
+        if support == 0:
+            continue
+
+        tp = (pred_c & label_c).sum().item()
+        fp = (pred_c & (~label_c)).sum().item()
+        fn = ((~pred_c) & label_c).sum().item()
+
+        precision = tp / (tp + fp + 1e-12)
+        recall = tp / (tp + fn + 1e-12)
+
+        f1 = 2.0 * precision * recall / (precision + recall + 1e-12)
+
+        f1s.append(f1)
+        recalls.append(recall)
+
+    macro_f1 = float(np.mean(f1s)) if len(f1s) > 0 else 0.0
+    balanced_acc = float(np.mean(recalls)) if len(recalls) > 0 else 0.0
+
+    return macro_f1, balanced_acc
+
 
 @torch.no_grad()
 def extract_features(
@@ -47,219 +112,263 @@ def extract_features(
     loader: DataLoader,
     device: torch.device,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
-    """Extract and cache encoder features for the entire dataset.
+    """
+    Extracts frozen encoder features once.
 
-    Args:
-        encoder: Frozen encoder.  Must implement ``forward_features(x)``.
-        loader:  DataLoader for the dataset to embed.
-        device:  Compute device.
+    This is better than recomputing encoder features at every linear-probe
+    epoch, especially when probing every 10-20 pretraining epochs.
 
     Returns:
-        features: Float tensor of shape ``(N, D)``.
-        labels:   Long tensor of shape ``(N,)``.
+        features: [N, D] on CPU
+        labels:   [N] on CPU
     """
+
     encoder.eval()
-    all_feats, all_labels = [], []
 
-    for images, labels in loader:
+    all_features = []
+    all_labels = []
+
+    for batch in loader:
+        images, labels = unpack_labeled_batch(batch)
+
         images = images.to(device, non_blocking=True)
-        feats  = encoder.forward_features(images)
-        all_feats.append(feats.cpu())
-        all_labels.append(labels)
 
-    return torch.cat(all_feats), torch.cat(all_labels)
+        features = encoder.forward_features(images)
 
-def train_linear_head(
+        all_features.append(features.detach().cpu())
+        all_labels.append(labels.detach().cpu())
+
+    features = torch.cat(all_features, dim=0)
+    labels = torch.cat(all_labels, dim=0).long()
+
+    return features, labels
+
+
+def train_linear_head_from_features(
     probe: LinearProbe,
     train_features: torch.Tensor,
     train_labels: torch.Tensor,
-    val_features: torch.Tensor,
-    val_labels: torch.Tensor,
-    cfg: dict,
-    logger: Logger,
+    cfg: Dict[str, Any],
     device: torch.device,
-) -> float:
-    """Train the linear classifier on pre-extracted features.
-
-    Args:
-        probe:          :class:`~models.heads.linear_probe.LinearProbe`.
-        train_features: Shape ``(N_train, D)``.
-        train_labels:   Shape ``(N_train,)``.
-        val_features:   Shape ``(N_val, D)``.
-        val_labels:     Shape ``(N_val,)``.
-        cfg:            ``linear_probe`` config sub-dict.
-        logger:         Logger instance.
-        device:         Compute device.
-
-    Returns:
-        Best validation accuracy achieved.
+    logger=None,
+) -> None:
     """
-    lr      = float(cfg.get("lr", 1e-3))
-    wd      = float(cfg.get("weight_decay", 0.0))
-    epochs  = int(cfg.get("epochs", 100))
-    batch_s = int(cfg.get("batch_size", 256))
+    Trains only the linear head using cached features.
+    Encoder is not used here.
+    """
+
+    lr = float(cfg.get("lr", 1e-3))
+    weight_decay = float(cfg.get("weight_decay", 0.0))
+    epochs = int(cfg.get("epochs", 5))
+    batch_size = int(cfg.get("feature_batch_size", cfg.get("batch_size", 256)))
+
+    train_ds = TensorDataset(train_features, train_labels)
+
+    train_loader = DataLoader(
+        train_ds,
+        batch_size=batch_size,
+        shuffle=True,
+        drop_last=False,
+    )
 
     probe.to(device)
-    optimizer = AdamW(probe.parameters(), lr=lr, weight_decay=wd)
+    probe.train()
+
+    optimizer = AdamW(
+        probe.parameters(),
+        lr=lr,
+        weight_decay=weight_decay,
+    )
+
     criterion = nn.CrossEntropyLoss()
-
-    train_ds = torch.utils.data.TensorDataset(train_features, train_labels)
-    train_ldr = DataLoader(train_ds, batch_size=batch_s, shuffle=True, drop_last=False)
-
-    best_val_acc = 0.0
 
     for epoch in range(epochs):
         probe.train()
-        epoch_loss = 0.0
 
-        for feats, labels in train_ldr:
-            feats, labels = feats.to(device), labels.to(device)
-            logits = probe(feats)
-            loss   = criterion(logits, labels)
+        total_loss = 0.0
+        total = 0
+
+        for features, labels in train_loader:
+            features = features.to(device, non_blocking=True)
+            labels = labels.to(device, non_blocking=True)
+
+            logits = probe(features)
+            loss = criterion(logits, labels)
+
             optimizer.zero_grad(set_to_none=True)
             loss.backward()
             optimizer.step()
-            epoch_loss += loss.item()
 
-        # Validation
-        probe.eval()
-        with torch.no_grad():
-            val_logits = probe(val_features.to(device))
-        val_acc = accuracy(val_logits.cpu(), val_labels, topk=1)
+            bs = labels.size(0)
+            total_loss += loss.item() * bs
+            total += bs
 
-        if val_acc > best_val_acc:
-            best_val_acc = val_acc
+        avg_loss = total_loss / max(total, 1)
 
-        if (epoch + 1) % 10 == 0:
+        if logger is not None:
             logger.info(
-                "  Linear probe epoch [%d/%d]  loss=%.4f  val_acc=%.2f%%",
-                epoch + 1, epochs, epoch_loss / len(train_ldr), val_acc * 100,
-            )
-            logger.log_scalars(
-                {"probe/val_acc": val_acc, "probe/loss": epoch_loss},
-                step=epoch,
+                f"Linear probe epoch {epoch + 1}/{epochs} | "
+                f"train_loss={avg_loss:.4f}"
             )
 
-    logger.info("Best val accuracy: %.2f%%", best_val_acc * 100)
-    return best_val_acc
 
-
-def run_linear_probe(
-    encoder: nn.Module,
-    train_loader: DataLoader,
-    val_loader: DataLoader,
-    test_loader: DataLoader,
-    cfg: dict,
-    logger: Logger,
+@torch.no_grad()
+def evaluate_linear_head_from_features(
+    probe: LinearProbe,
+    test_features: torch.Tensor,
+    test_labels: torch.Tensor,
+    num_classes: int,
     device: torch.device,
-    label_fraction: Optional[float] = None,
-) -> dict:
-    """End-to-end linear probe evaluation.
-
-    1. Freeze the encoder.
-    2. Extract features for train / val / test sets.
-    3. Train a linear classifier on the training features.
-    4. Evaluate on the test set (accuracy + AUROC).
-
-    Args:
-        encoder:        Pretrained encoder.
-        train_loader:   DataLoader for labelled training data.
-        val_loader:     DataLoader for validation data.
-        test_loader:    DataLoader for test data.
-        cfg:            Full experiment config.
-        logger:         Logger instance.
-        device:         Compute device.
-        label_fraction: If provided, restricts training labels to this
-                        fraction (for the few-shot protocol).
-
-    Returns:
-        Dictionary with keys ``"acc"`` and ``"auroc"``.
+    batch_size: int = 512,
+) -> Dict[str, float]:
     """
-    probe_cfg = cfg.get("linear_probe", {
-        "lr": 1e-3, "weight_decay": 0.0, "epochs": 100, "batch_size": 256
-    })
+    Evaluates linear probe on cached test features.
+    """
 
-    # Freeze encoder
+    test_ds = TensorDataset(test_features, test_labels)
+
+    test_loader = DataLoader(
+        test_ds,
+        batch_size=batch_size,
+        shuffle=False,
+        drop_last=False,
+    )
+
+    criterion = nn.CrossEntropyLoss()
+
+    probe.eval()
+
+    total_loss = 0.0
+    total = 0
+    correct = 0
+
+    all_preds = []
+    all_labels = []
+
+    for features, labels in test_loader:
+        features = features.to(device, non_blocking=True)
+        labels = labels.to(device, non_blocking=True)
+
+        logits = probe(features)
+        loss = criterion(logits, labels)
+
+        preds = logits.argmax(dim=1)
+
+        bs = labels.size(0)
+
+        total_loss += loss.item() * bs
+        total += bs
+        correct += (preds == labels).sum().item()
+
+        all_preds.append(preds.cpu())
+        all_labels.append(labels.cpu())
+
+    all_preds = torch.cat(all_preds, dim=0)
+    all_labels = torch.cat(all_labels, dim=0)
+
+    macro_f1, balanced_acc = compute_macro_f1_and_balanced_accuracy(
+        preds=all_preds,
+        labels=all_labels,
+        num_classes=num_classes,
+    )
+
+    return {
+        "probe_loss": total_loss / max(total, 1),
+        "probe_acc": correct / max(total, 1),
+        "probe_macro_f1": macro_f1,
+        "probe_balanced_acc": balanced_acc,
+    }
+
+
+def train_and_eval_linear_probe(
+    encoder: nn.Module,
+    probe_train_loader: DataLoader,
+    probe_test_loader: DataLoader,
+    num_classes: int,
+    device: torch.device,
+    args: Dict[str, Any],
+    logger=None,
+) -> Dict[str, float]:
+    """
+    Main function called from pretrain.py.
+
+    Flow:
+        1. Freeze encoder.
+        2. Extract train features from NCT labeled train.
+        3. Extract test features from CRC-VAL-HE-7K.
+        4. Train linear head.
+        5. Evaluate macro F1 / balanced accuracy / acc / loss.
+
+    This matches your pretraining monitoring protocol.
+    """
+
+    probe_cfg = args.get("linear_probe", {})
+
     for p in encoder.parameters():
         p.requires_grad_(False)
+
     encoder.eval()
 
-    logger.info("Extracting features …")
-    train_feats, train_lbls = extract_features(encoder, train_loader, device)
-    val_feats,   val_lbls   = extract_features(encoder, val_loader,   device)
-    test_feats,  test_lbls  = extract_features(encoder, test_loader,  device)
-    logger.info(
-        "Features extracted  train=%d  val=%d  test=%d.",
-        len(train_feats), len(val_feats), len(test_feats),
+    if logger is not None:
+        logger.info("Extracting linear-probe train features...")
+
+    train_features, train_labels = extract_features(
+        encoder=encoder,
+        loader=probe_train_loader,
+        device=device,
     )
 
-    num_classes = int(train_lbls.max().item()) + 1
-    in_dim      = train_feats.shape[1]
-    probe       = LinearProbe(in_dim, num_classes)
+    if logger is not None:
+        logger.info(
+            f"Train features extracted: "
+            f"features={tuple(train_features.shape)} labels={tuple(train_labels.shape)}"
+        )
+        logger.info("Extracting linear-probe test features...")
 
-    train_linear_head(
-        probe, train_feats, train_lbls,
-        val_feats, val_lbls,
-        probe_cfg, logger, device,
+    test_features, test_labels = extract_features(
+        encoder=encoder,
+        loader=probe_test_loader,
+        device=device,
     )
 
-    # Test evaluation
-    probe.eval()
-    with torch.no_grad():
-        test_logits = probe(test_feats.to(device)).cpu()
+    if logger is not None:
+        logger.info(
+            f"Test features extracted: "
+            f"features={tuple(test_features.shape)} labels={tuple(test_labels.shape)}"
+        )
 
-    test_acc   = accuracy(test_logits, test_lbls, topk=1)
-    test_auroc = auroc(test_logits, test_lbls, num_classes=num_classes)
+    feat_dim = train_features.shape[1]
 
-    results = {"acc": test_acc, "auroc": test_auroc}
-
-    tag = f"frac={label_fraction:.2f}" if label_fraction is not None else "full"
-    logger.info(
-        "Linear probe [%s]  test_acc=%.2f%%  test_auroc=%.4f",
-        tag, test_acc * 100, test_auroc,
+    probe = LinearProbe(
+        in_dim=feat_dim,
+        num_classes=num_classes,
     )
-    logger.log_scalars(
-        {f"test/{tag}/acc": test_acc, f"test/{tag}/auroc": test_auroc},
-        step=0,
+
+    train_linear_head_from_features(
+        probe=probe,
+        train_features=train_features,
+        train_labels=train_labels,
+        cfg=probe_cfg,
+        device=device,
+        logger=logger,
     )
-    return results
 
-class LinearProbe(nn.Module):
-    """Linear probe classifier for evaluating representations."""
+    result = evaluate_linear_head_from_features(
+        probe=probe,
+        test_features=test_features,
+        test_labels=test_labels,
+        num_classes=num_classes,
+        device=device,
+        batch_size=int(probe_cfg.get("eval_batch_size", probe_cfg.get("batch_size", 512))),
+    )
 
-    def __init__(self, feature_dim, num_classes):
-        super().__init__()
-        self.classifier = nn.Linear(feature_dim, num_classes)
+    if logger is not None:
+        logger.info(
+            "Linear probe on CRC-VAL-HE-7K | "
+            f"loss={result['probe_loss']:.4f} | "
+            f"acc={result['probe_acc']:.4f} | "
+            f"macro_f1={result['probe_macro_f1']:.4f} | "
+            f"balanced_acc={result['probe_balanced_acc']:.4f}"
+        )
 
-    def forward(self, x):
-        return self.classifier(x)
-    
-def evaluate_linear_probe(model, linear_probe, val_loader, device, use_amp=True):
-    """Evaluate linear probe on validation set."""
-    model.eval()
-    linear_probe.eval()
-
-    total_loss = 0
-    correct = 0
-    total = 0
-
-    with torch.no_grad():
-        for data, target in val_loader:
-            data = data.to(device, non_blocking=True)
-            target = target.to(device, non_blocking=True)
-
-            with autocast("cuda", enabled=use_amp):
-                features, _ = model(data)
-
-            outputs = linear_probe(features.float())
-            loss = F.cross_entropy(outputs, target)
-
-            total_loss += loss.item()
-            _, predicted = outputs.max(1)
-            total += target.size(0)
-            correct += predicted.eq(target).sum().item()
-
-    accuracy = 100.0 * correct / total
-    avg_loss = total_loss / len(val_loader)
-
-    return accuracy, avg_loss
+    return result
