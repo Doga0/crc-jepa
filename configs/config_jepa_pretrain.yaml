@@ -1,0 +1,114 @@
+data:
+  # --------------------------------------------------
+  # Dataloader
+  # --------------------------------------------------
+  batch_size: 512
+  num_workers: 12
+  pin_mem: true
+
+  # --------------------------------------------------
+  # Image / transform
+  # --------------------------------------------------
+  crop_size: 224
+  image_size: 224
+  crop_scale:
+    - 0.3
+    - 1.0
+
+  use_horizontal_flip: true
+  use_vertical_flip: true
+  use_color_distortion: false
+  color_jitter_strength: 0.0
+  use_gaussian_blur: false
+
+  image_column: image
+  label_column: label
+  num_classes: 9
+
+  # --------------------------------------------------
+  # Pretraining dataset selection
+  # Options:
+  #   nct
+  #   tcga
+  #   nct_tcga
+  # --------------------------------------------------
+  pretrain_dataset: nct
+
+  # --------------------------------------------------
+  # NCT-CRC-HE from Hugging Face
+  # Available splits:
+  #   NCT_CRC_HE_100K
+  #   NCT_CRC_HE_100K_NONORM
+  #   CRC_VAL_HE_7K
+  # --------------------------------------------------
+  nct_hf_dataset: 1aurent/NCT-CRC-HE
+  nct_hf_split: NCT_CRC_HE_100K
+
+  nct_ssl_val_size: 10000
+  nct_ssl_val_ratio: 0.1
+  nct_ssl_split_seed: 42
+  nct_ssl_split_json: splits/nct_ssl_split.json
+
+  # --------------------------------------------------
+  # TCGA local SSL patches
+  # --------------------------------------------------
+  tcga_root_path: /content/drive/MyDrive/crc-jepa/tcga-dataset/patches
+  tcga_group_level: patient
+  tcga_ssl_val_ratio: 0.0625
+  tcga_ssl_split_seed: 42
+  tcga_ssl_split_json: splits/tcga_ssl_split.json
+
+  # --------------------------------------------------
+  # External test for linear probe
+  # --------------------------------------------------
+  crc_val_hf_dataset: 1aurent/NCT-CRC-HE
+  crc_val_hf_split: CRC_VAL_HE_7K
+linear_probe:
+  enabled: true
+  every_n_epochs: 10
+  run_at_last_epoch: true
+  train_source: nct_ssl_train
+  epochs: 5
+  batch_size: 128
+  lr: 0.001
+  weight_decay: 0.0
+  max_train_samples: null
+  seed: 42
+logging:
+  folder: /content/drive/MyDrive/crc-jepa/codes/logs 
+  write_tag: jepa
+mask:
+  allow_overlap: false
+  aspect_ratio:
+  - 0.75
+  - 1.5
+  enc_mask_scale:
+  - 0.85
+  - 1.0
+  min_keep: 10
+  num_enc_masks: 1
+  num_pred_masks: 4
+  patch_size: 16
+  pred_mask_scale:
+  - 0.15
+  - 0.2
+meta:
+  copy_data: false
+  load_checkpoint: false
+  model_name: vit_small
+  pred_depth: 12
+  pred_emb_dim: 384
+  read_checkpoint: null
+  use_bfloat16: true
+optimization:
+  ema:
+  - 0.996
+  - 1.0
+  epochs: 200
+  final_lr: 1.0e-06
+  final_weight_decay: 0.4
+  ipe_scale: 1.0
+  lr: 0.001
+  start_lr: 0.0002
+  warmup: 40
+  weight_decay: 0.04
