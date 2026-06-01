@@ -8,7 +8,7 @@ from training.logging import (
 from models.jepa.utils import repeat_interleave_batch, apply_masks
 from models.jepa.collator import MaskCollator
 from dataset.crc_loader import make_crc_ssl_and_probe_loaders
-from models.jepa.linear_probe import train_and_eval_linear_probe
+from training.linear_probe import train_and_eval_linear_probe
 
 import numpy as np
 import torch
@@ -36,43 +36,6 @@ torch.backends.cudnn.benchmark = True
 
 logging.basicConfig(stream=sys.stdout, level=logging.INFO)
 logger = logging.getLogger()
-
-
-def compute_macro_f1_and_balanced_accuracy(
-    preds: torch.Tensor,
-    labels: torch.Tensor,
-    num_classes: int,
-):
-    preds = preds.cpu()
-    labels = labels.cpu()
-
-    f1s = []
-    recalls = []
-
-    for c in range(num_classes):
-        pred_c = preds == c
-        label_c = labels == c
-
-        tp = (pred_c & label_c).sum().item()
-        fp = (pred_c & (~label_c)).sum().item()
-        fn = ((~pred_c) & label_c).sum().item()
-        support = label_c.sum().item()
-
-        if support == 0:
-            continue
-
-        precision = tp / (tp + fp + 1e-12)
-        recall = tp / (tp + fn + 1e-12)
-
-        f1 = 2.0 * precision * recall / (precision + recall + 1e-12)
-
-        f1s.append(f1)
-        recalls.append(recall)
-
-    macro_f1 = float(np.mean(f1s)) if len(f1s) > 0 else 0.0
-    balanced_acc = float(np.mean(recalls)) if len(recalls) > 0 else 0.0
-
-    return macro_f1, balanced_acc
 
 
 def append_epoch_metrics_csv(path: str, row: dict):
