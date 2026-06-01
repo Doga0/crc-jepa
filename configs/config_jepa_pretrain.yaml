@@ -93,6 +93,7 @@ mask:
   - 0.15
   - 0.2
 meta:
+  method: jepa
   copy_data: false
   load_checkpoint: false
   model_name: vit_small
