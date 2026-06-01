@@ -8,10 +8,64 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 from PIL import Image
 
 from datasets import load_dataset
-from torch.utils.data import Dataset, DataLoader, ConcatDataset
+from torch.utils.data import Dataset, DataLoader, ConcatDataset, Subset
+import torch
 
 from training.transforms import build_ssl_transform
 from dataset.utils.tcga import TCGACRCPatches
+
+def dino_collate_fn(batch):
+    """
+    Collate function for DINO multi-crop training.
+
+    Each dataset sample should return:
+        {
+            "views": [crop1, crop2, local1, ...],
+            "index": idx,
+        }
+
+    Output:
+        images: list of tensors
+            [
+                Tensor[B, C, H_global, W_global],
+                Tensor[B, C, H_global, W_global],
+                Tensor[B, C, H_local, W_local],
+                ...
+            ]
+    """
+
+    views = []
+
+    for sample in batch:
+        if isinstance(sample, dict):
+            if "views" not in sample:
+                raise KeyError(f"Expected key 'views', got keys: {list(sample.keys())}")
+            sample_views = sample["views"]
+        else:
+            sample_views = sample
+
+        if not isinstance(sample_views, (list, tuple)):
+            raise TypeError(
+                "DINO expects transform to return a list of crops. "
+                "Use build_ssl_transform(args, mode='dino')."
+            )
+
+        views.append(sample_views)
+
+    num_crops = len(views[0])
+
+    for v in views:
+        if len(v) != num_crops:
+            raise ValueError("All samples must have the same number of DINO crops.")
+
+    batch_crops = []
+
+    for crop_id in range(num_crops):
+        batch_crops.append(
+            torch.stack([views[i][crop_id] for i in range(len(views))], dim=0)
+        )
+
+    return batch_crops
 
 
 def ensure_pil_image(img: Any) -> Image.Image:
@@ -215,18 +269,128 @@ def maybe_limit_indices(
 
     return indices[:max_samples]
 
+def _resolve_ssl_method(args, method=None):
+    """
+    Resolves SSL method from explicit argument or config.
+    """
+    if method is None:
+        method = args.get("method", "jepa")
+
+    method = str(method).lower().strip()
+
+    aliases = {
+        "jepa": "jepa",
+        "dino": "dino",
+    }
+
+    method = aliases.get(method, method)
+
+    if method not in {"jepa", "dino"}:
+        raise ValueError(
+            f"Unsupported SSL method: {method}. "
+            "Supported methods are: 'jepa', 'dino'."
+        )
+
+    return method
+
+def _resolve_ssl_collate_fn(method, collator=None):
+    """
+    Resolves SSL collate function.
+    """
+    if method == "jepa":
+        if collator is None:
+            raise ValueError(
+                "JEPA selected but collator is None. "
+                "Pass JEPA collator to make_crc_ssl_and_probe_loaders(...)."
+            )
+        return collator
+
+    if method == "dino":
+        if collator is not None:
+            return collator
+        return dino_collate_fn
+
+    raise ValueError(f"Unsupported SSL method: {method}")
+
+def _build_ssl_transforms(args, method):
+    """
+    Builds method-specific SSL transforms.
+
+    JEPA:
+        train -> mode='jepa'
+        val   -> mode='eval'
+
+    DINO:
+        train -> mode='dino'
+        val   -> mode='dino'
+    """
+    if method == "jepa":
+        ssl_train_transform = build_ssl_transform(args, mode="jepa")
+        ssl_val_transform = build_ssl_transform(args, mode="eval")
+
+    elif method == "dino":
+        ssl_train_transform = build_ssl_transform(args, mode="dino")
+        ssl_val_transform = build_ssl_transform(args, mode="dino")
+
+    else:
+        raise ValueError(f"Unsupported SSL method: {method}")
+
+    probe_train_transform = build_ssl_transform(args, mode="eval")
+    probe_test_transform = build_ssl_transform(args, mode="eval")
+
+    return (
+        ssl_train_transform,
+        ssl_val_transform,
+        probe_train_transform,
+        probe_test_transform,
+    )
+
+def _maybe_limit_ssl_dataset(dataset, max_samples):
+    """
+    Optionally limits SSL train dataset size.
+
+    This is useful for fair/debug comparisons.
+    If max_samples is None, dataset is returned unchanged.
+    """
+    if max_samples is None:
+        return dataset
+
+    max_samples = int(max_samples)
+    max_samples = min(max_samples, len(dataset))
+
+    return Subset(dataset, list(range(max_samples)))
+
+def _dataset_summary(dataset):
+    """
+    Safely summarizes normal datasets and Subset-wrapped datasets.
+    """
+    if hasattr(dataset, "summary"):
+        return dataset.summary()
+
+    if isinstance(dataset, Subset):
+        base_dataset = dataset.dataset
+        if hasattr(base_dataset, "summary"):
+            return {
+                "subset_len": len(dataset),
+                "base_summary": base_dataset.summary(),
+            }
+
+    return len(dataset)
 
 def make_crc_ssl_and_probe_loaders(
     args,
-    collator,
+    collator=None,
+    method=None,
     num_workers: int = 8,
     pin_mem: bool = True,
 ):
     """
-    Builds all loaders required by the requested pipeline.
+    Unified JEPA / DINO dataloader builder.
 
     SSL train:
-        NCT_SSL_train + TCGA_SSL_train
+        NCT_SSL_train
+        TCGA_SSL_train
+        or NCT_SSL_train + TCGA_SSL_train
 
     SSL validation:
         NCT_SSL_val
@@ -235,24 +399,61 @@ def make_crc_ssl_and_probe_loaders(
     Linear probe:
         Train: NCT labeled train
         Test:  CRC-VAL-HE-7K
+
+    Parameters
+    ----------
+    args:
+        YAML config dictionary.
+
+    collator:
+        JEPA collator for method='jepa'.
+        Optional for method='dino'. If None, dino_collate_fn is used.
+
+    method:
+        'jepa' or 'dino'.
+        If None, it is read from config.
+
+    num_workers:
+        DataLoader worker count.
+
+    pin_mem:
+        DataLoader pin_memory flag.
     """
+
+    # --------------------------------------------------
+    # Method
+    # --------------------------------------------------
+    method = _resolve_ssl_method(args, method=method)
+
+    ssl_collate_fn = _resolve_ssl_collate_fn(
+        method=method,
+        collator=collator,
+    )
 
     # --------------------------------------------------
     # Transforms
     # --------------------------------------------------
-    ssl_train_transform = build_ssl_transform(args, mode="jepa")
-    ssl_val_transform = build_ssl_transform(args, mode="eval")
-
-    probe_train_transform = build_ssl_transform(args, mode="eval")
-    probe_test_transform = build_ssl_transform(args, mode="eval")
+    (
+        ssl_train_transform,
+        ssl_val_transform,
+        probe_train_transform,
+        probe_test_transform,
+    ) = _build_ssl_transforms(args, method=method)
 
     batch_size = args["data"]["batch_size"]
 
     # --------------------------------------------------
     # NCT SSL split
     # --------------------------------------------------
-    nct_hf_name = args["data"].get("nct_hf_dataset", "1aurent/NCT-CRC-HE")
-    nct_hf_split = args["data"].get("nct_hf_split", "NCT_CRC_HE_100K")
+    nct_hf_name = args["data"].get(
+        "nct_hf_dataset",
+        "1aurent/NCT-CRC-HE",
+    )
+
+    nct_hf_split = args["data"].get(
+        "nct_hf_split",
+        "NCT_CRC_HE_100K",
+    )
 
     nct_full = load_dataset(
         nct_hf_name,
@@ -262,7 +463,10 @@ def make_crc_ssl_and_probe_loaders(
 
     nct_ssl_split = load_or_create_nct_ssl_split(
         n=len(nct_full),
-        split_json=args["data"].get("nct_ssl_split_json", "splits/nct_ssl_split.json"),
+        split_json=args["data"].get(
+            "nct_ssl_split_json",
+            "splits/nct_ssl_split.json",
+        ),
         val_size=args["data"].get("nct_ssl_val_size", 5000),
         val_ratio=args["data"].get("nct_ssl_val_ratio", 0.05),
         seed=args["data"].get("nct_ssl_split_seed", 42),
@@ -295,7 +499,10 @@ def make_crc_ssl_and_probe_loaders(
         val_ratio=args["data"].get("tcga_ssl_val_ratio", 0.1),
         seed=args["data"].get("tcga_ssl_split_seed", 42),
         group_level=args["data"].get("tcga_group_level", "patient"),
-        split_json=args["data"].get("tcga_ssl_split_json", "splits/tcga_ssl_split.json"),
+        split_json=args["data"].get(
+            "tcga_ssl_split_json",
+            "splits/tcga_ssl_split.json",
+        ),
     )
 
     tcga_ssl_val = TCGACRCPatches(
@@ -305,10 +512,32 @@ def make_crc_ssl_and_probe_loaders(
         val_ratio=args["data"].get("tcga_ssl_val_ratio", 0.1),
         seed=args["data"].get("tcga_ssl_split_seed", 42),
         group_level=args["data"].get("tcga_group_level", "patient"),
-        split_json=args["data"].get("tcga_ssl_split_json", "splits/tcga_ssl_split.json"),
+        split_json=args["data"].get(
+            "tcga_ssl_split_json",
+            "splits/tcga_ssl_split.json",
+        ),
     )
 
-    pretrain_dataset = args["data"].get("pretrain_dataset", "nct_tcga")
+    # --------------------------------------------------
+    # Optional SSL train limits
+    # --------------------------------------------------
+    nct_ssl_train = _maybe_limit_ssl_dataset(
+        nct_ssl_train,
+        max_samples=args["data"].get("max_nct_ssl_train_samples", None),
+    )
+
+    tcga_ssl_train = _maybe_limit_ssl_dataset(
+        tcga_ssl_train,
+        max_samples=args["data"].get("max_tcga_ssl_train_samples", None),
+    )
+
+    # --------------------------------------------------
+    # Select SSL train dataset
+    # --------------------------------------------------
+    pretrain_dataset = args["data"].get(
+        "pretrain_dataset",
+        "nct_tcga",
+    ).lower()
 
     if pretrain_dataset == "nct":
         ssl_train_dataset = nct_ssl_train
@@ -330,6 +559,9 @@ def make_crc_ssl_and_probe_loaders(
             "'nct', 'tcga', 'nct_tcga'"
         )
 
+    # --------------------------------------------------
+    # SSL train loader
+    # --------------------------------------------------
     ssl_train_loader = DataLoader(
         ssl_train_dataset,
         batch_size=batch_size,
@@ -337,9 +569,12 @@ def make_crc_ssl_and_probe_loaders(
         num_workers=num_workers,
         pin_memory=pin_mem,
         drop_last=True,
-        collate_fn=collator,
+        collate_fn=ssl_collate_fn,
     )
 
+    # --------------------------------------------------
+    # SSL validation loaders
+    # --------------------------------------------------
     ssl_val_loader_nct = DataLoader(
         nct_ssl_val,
         batch_size=batch_size,
@@ -347,7 +582,7 @@ def make_crc_ssl_and_probe_loaders(
         num_workers=num_workers,
         pin_memory=pin_mem,
         drop_last=False,
-        collate_fn=collator,
+        collate_fn=ssl_collate_fn,
     )
 
     ssl_val_loader_tcga = DataLoader(
@@ -357,7 +592,7 @@ def make_crc_ssl_and_probe_loaders(
         num_workers=num_workers,
         pin_memory=pin_mem,
         drop_last=False,
-        collate_fn=collator,
+        collate_fn=ssl_collate_fn,
     )
 
     ssl_val_loaders = {
@@ -368,17 +603,26 @@ def make_crc_ssl_and_probe_loaders(
     # --------------------------------------------------
     # Linear probe datasets
     # --------------------------------------------------
-    class_names = infer_class_names(nct_full, label_column=args["data"].get("label_column", "label"))
+    class_names = infer_class_names(
+        nct_full,
+        label_column=args["data"].get("label_column", "label"),
+    )
 
-    probe_train_source = args.get("linear_probe", {}).get("train_source", "nct_ssl_train")
+    probe_train_source = args.get("linear_probe", {}).get(
+        "train_source",
+        "nct_ssl_train",
+    )
 
     if probe_train_source == "all_nct_train":
         probe_train_indices = list(range(len(nct_full)))
+
     elif probe_train_source == "nct_ssl_train":
         probe_train_indices = list(nct_ssl_split["train"])
+
     else:
         raise ValueError(
-            "linear_probe.train_source must be 'nct_ssl_train' or 'all_nct_train'"
+            "linear_probe.train_source must be "
+            "'nct_ssl_train' or 'all_nct_train'"
         )
 
     probe_train_indices = maybe_limit_indices(
@@ -397,8 +641,14 @@ def make_crc_ssl_and_probe_loaders(
     )
 
     crc_val = load_dataset(
-        args["data"].get("crc_val_hf_dataset", "1aurent/NCT-CRC-HE"),
-        split=args["data"].get("crc_val_hf_split", "CRC_VAL_HE_7K"),
+        args["data"].get(
+            "crc_val_hf_dataset",
+            "1aurent/NCT-CRC-HE",
+        ),
+        split=args["data"].get(
+            "crc_val_hf_split",
+            "CRC_VAL_HE_7K",
+        ),
         cache_dir=args["data"].get("cache_dir", None),
     )
 
@@ -411,7 +661,10 @@ def make_crc_ssl_and_probe_loaders(
         class_names=class_names,
     )
 
-    probe_batch_size = args.get("linear_probe", {}).get("batch_size", batch_size)
+    probe_batch_size = args.get("linear_probe", {}).get(
+        "batch_size",
+        batch_size,
+    )
 
     probe_train_loader = DataLoader(
         probe_train_dataset,
@@ -431,12 +684,16 @@ def make_crc_ssl_and_probe_loaders(
         drop_last=False,
     )
 
+    # --------------------------------------------------
+    # Summary
+    # --------------------------------------------------
     summaries = {
+        "method": method,
         "pretrain_dataset": pretrain_dataset,
-        "nct_ssl_train": len(nct_ssl_train),
-        "nct_ssl_val": len(nct_ssl_val),
-        "tcga_ssl_train": tcga_ssl_train.summary(),
-        "tcga_ssl_val": tcga_ssl_val.summary(),
+        "nct_ssl_train": _dataset_summary(nct_ssl_train),
+        "nct_ssl_val": _dataset_summary(nct_ssl_val),
+        "tcga_ssl_train": _dataset_summary(tcga_ssl_train),
+        "tcga_ssl_val": _dataset_summary(tcga_ssl_val),
         "ssl_train_total": len(ssl_train_dataset),
         "probe_train": len(probe_train_dataset),
         "probe_test_crc_val": len(probe_test_dataset),

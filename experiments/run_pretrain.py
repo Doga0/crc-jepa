@@ -3,25 +3,32 @@ import logging
 import os
 import pprint
 import yaml
-
-from training.pretrain import pretrain as app_main
+from pathlib import Path
 
 
 def parse_args():
-    parser = argparse.ArgumentParser(description="I-JEPA Pretraining")
+    parser = argparse.ArgumentParser(description="SSL Pretraining")
 
     parser.add_argument(
         "--config",
         type=str,
         default="configs/pretrain.yaml",
-        help="Path to yaml config"
+        help="Path to yaml config",
     )
 
     parser.add_argument(
         "--device",
         type=str,
         default="0",
-        help="CUDA device id"
+        help="CUDA device id",
+    )
+
+    parser.add_argument(
+        "--method",
+        type=str,
+        default=None,
+        choices=["jepa", "dino"],
+        help="Pretraining method. If not given, reads meta.method from config.",
     )
 
     return parser.parse_args()
@@ -30,35 +37,41 @@ def parse_args():
 def run():
     args = parse_args()
 
-    # -----------------------------
-    # GPU
-    # -----------------------------
     os.environ["CUDA_VISIBLE_DEVICES"] = args.device
 
-    # -----------------------------
-    # Logging
-    # -----------------------------
     logging.basicConfig(
         level=logging.INFO,
-        format="%(asctime)s | %(levelname)s | %(message)s"
+        format="%(asctime)s | %(levelname)s | %(message)s",
     )
 
     logger = logging.getLogger()
 
-    # -----------------------------
-    # Load config
-    # -----------------------------
-    logger.info(f"Loading config: {args.config}")
+    config_path = Path(args.config)
 
-    with open(args.config, "r") as f:
+    logger.info(f"Loading config: {config_path}")
+
+    with open(config_path, "r") as f:
         cfg = yaml.safe_load(f)
 
+    method = args.method or cfg.get("meta", {}).get("method", "jepa")
+    method = method.lower()
+
+    cfg.setdefault("meta", {})
+    cfg["meta"]["method"] = method
+
+    logger.info(f"Pretraining method: {method}")
     logger.info("Configuration:")
     pprint.pprint(cfg)
 
-    # -----------------------------
-    # Run pretraining
-    # -----------------------------
+    if method == "jepa":
+        from training.pretrain_jepa import pretrain as app_main
+
+    elif method == "dino":
+        from training.pretrain_dino import pretrain as app_main
+
+    else:
+        raise ValueError(f"Unknown pretraining method: {method}")
+
     app_main(cfg)
 
 
