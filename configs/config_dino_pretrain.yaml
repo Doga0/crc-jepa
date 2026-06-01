@@ -1,0 +1,155 @@
+data:
+  batch_size: 512
+  num_workers: 12
+  pin_mem: true
+
+  crop_size: 224
+  image_size: 224
+  crop_scale:
+    - 0.3
+    - 1.0
+
+  use_horizontal_flip: true
+  use_vertical_flip: true
+  use_color_distortion: false
+  color_jitter_strength: 0.0
+  use_gaussian_blur: false
+
+  image_column: image
+  label_column: label
+  num_classes: 9
+
+  pretrain_dataset: nct
+
+  nct_hf_dataset: 1aurent/NCT-CRC-HE
+  nct_hf_split: NCT_CRC_HE_100K
+
+  nct_ssl_val_size: 10000
+  nct_ssl_val_ratio: 0.1
+  nct_ssl_split_seed: 42
+  nct_ssl_split_json: splits/nct_ssl_split.json
+
+  tcga_root_path: /content/drive/MyDrive/crc-jepa/tcga-dataset/patches
+  tcga_group_level: patient
+  tcga_ssl_val_ratio: 0.0625
+  tcga_ssl_split_seed: 42
+  tcga_ssl_split_json: splits/tcga_ssl_split.json
+
+  crc_val_hf_dataset: 1aurent/NCT-CRC-HE
+  crc_val_hf_split: CRC_VAL_HE_7K
+
+linear_probe:
+  enabled: true
+  every_n_epochs: 10
+  run_at_last_epoch: true
+  train_source: nct_ssl_train
+  epochs: 5
+  batch_size: 128
+  lr: 0.001
+  weight_decay: 0.0
+  max_train_samples: null
+  seed: 42
+
+logging:
+  folder: /content/drive/MyDrive/crc-jepa/codes/logs
+  write_tag: dino
+
+mask:
+  patch_size: 16
+
+meta:
+  method: dino
+  copy_data: false
+  load_checkpoint: false
+  model_name: vit_small
+  read_checkpoint: null
+  use_bfloat16: true
+
+optimization:
+  ema:
+    - 0.996
+    - 1.0
+  epochs: 200
+  final_lr: 1.0e-06
+  final_weight_decay: 0.4
+  ipe_scale: 1.0
+  lr: 0.0005
+  start_lr: 0.0
+  warmup: 40
+  weight_decay: 0.04
+
+dino:
+  out_dim: 65536
+  momentum_teacher: 0.996
+
+  student_temp: 0.1
+  warmup_teacher_temp: 0.04
+  teacher_temp: 0.04
+  warmup_teacher_temp_epochs: 0
+  center_momentum: 0.9
+
+  norm_last_layer: true
+  use_bn_in_head: false
+  head_nlayers: 3
+  head_hidden_dim: 2048
+  head_bottleneck_dim: 256
+
+  drop_path_rate: 0.0
+  clip_grad: 3.0
+  freeze_last_layer: 1
+
+  num_local_crops: 8
+
+augmentation:
+  normalize:
+    mean:
+      - 0.7008
+      - 0.5384
+      - 0.6916
+    std:
+      - 0.2350
+      - 0.2774
+      - 0.2128
+
+  random_resized_crop:
+    scale:
+      - 0.3
+      - 1.0
+    ratio:
+      - 0.75
+      - 1.33
+
+  global_crops_scale:
+    - 0.3
+    - 1.0
+
+  local_crops_scale:
+    - 0.05
+    - 0.4
+
+  local_crop_size: 96
+  num_local_crops: 8
+
+  horizontal_flip: true
+  vertical_flip: true
+
+  color_jitter:
+    enabled: false
+    prob: 0.8
+    brightness: 0.4
+    contrast: 0.4
+    saturation: 0.2
+    hue: 0.1
+
+  grayscale:
+    prob: 0.0
+
+  gaussian_blur:
+    enabled: false
+    global_prob:
+      - 1.0
+      - 0.1
+    local_prob: 0.5
+
+  stain_jitter:
+    enabled: false
