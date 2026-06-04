@@ -1,0 +1,64 @@
+data:
+  batch_size: 512
+  num_workers: 8
+  pin_mem: true
+
+  crop_size: 224
+  image_size: 224
+  crop_scale:
+    - 0.6
+    - 1.0
+
+  use_horizontal_flip: true
+  use_vertical_flip: true
+  use_color_distortion: false
+  color_jitter_strength: 0.0
+  use_gaussian_blur: false
+
+  image_column: image
+  label_column: label
+  num_classes: 9
+
+  nct_hf_dataset: 1aurent/NCT-CRC-HE
+  nct_hf_split: NCT_CRC_HE_100K
+
+  nct_ssl_val_size: 10000
+  nct_ssl_val_ratio: 0.1
+  nct_ssl_split_seed: 42
+  nct_ssl_split_json: splits/nct_ssl_split.json
+
+  crc_val_hf_dataset: 1aurent/NCT-CRC-HE
+  crc_val_hf_split: CRC_VAL_HE_7K
+
+mask:
+  patch_size: 16
+
+meta:
+  method: resnet50
+  model_name: resnet50
+  use_bfloat16: true
+
+logging:
+  folder: /content/drive/MyDrive/crc-jepa/codes/logs
+  write_tag: resnet50
+
+finetune:
+  # true  -> ImageNet pretrained ResNet50
+  # false -> scratch ResNet50
+  pretrained: true
+
+  checkpoint: null
+
+  epochs: 30
+  batch_size: 512
+
+  backbone_lr: 0.00001
+  head_lr: 0.001
+  min_lr: 0.000001
+  weight_decay: 0.0001
+
+  freeze_backbone_epochs: 2
+  use_cosine_scheduler: true
+
+  max_train_samples: null
+  seed: 42
