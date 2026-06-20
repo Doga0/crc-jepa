@@ -69,7 +69,7 @@ linear_probe:
   run_at_last_epoch: true
   train_source: nct_ssl_train
   epochs: 5
-  batch_size: 128
+  batch_size: 512
   lr: 0.001
   weight_decay: 0.0
   max_train_samples: null
@@ -105,7 +105,7 @@ optimization:
   ema:
   - 0.996
   - 1.0
-  epochs: 200
+  epochs: 300
   final_lr: 1.0e-06
   final_weight_decay: 0.4
   ipe_scale: 1.0

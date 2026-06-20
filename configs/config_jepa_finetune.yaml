@@ -47,7 +47,7 @@ finetune:
   checkpoint: /content/drive/MyDrive/crc-jepa/codes/logs/jepa_pretrain_v1/jepa-latest.pt
 
   epochs: 30
-  batch_size: 128
+  batch_size: 512
 
   backbone_lr: 0.00001
   head_lr: 0.001
