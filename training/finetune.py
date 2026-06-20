@@ -190,6 +190,13 @@ def append_csv(path: str, row: dict):
         "test_balanced_acc",
         "lr_backbone",
         "lr_head",
+        "early_stop_monitor",
+        "early_stop_score",
+        "early_stop_best_score",
+        "early_stop_best_epoch",
+        "early_stop_patience",
+        "early_stop_counter",
+        "early_stop_triggered",
     ]
 
     file_exists = os.path.exists(path)
@@ -352,6 +359,170 @@ def log_per_class_metrics(
             f"f1={row['f1']:.4f} | "
             f"accuracy={row['accuracy']:.4f}"
         )
+
+
+# --------------------------------------------------
+# Early stopping
+# --------------------------------------------------
+def _resolve_method_patience(
+    patience_cfg: Any,
+    method: str,
+) -> Optional[int]:
+    """
+    Reads patience either as a scalar or as a method-specific dictionary.
+
+    Supported examples:
+        finetune:
+          early_stopping:
+            patience:
+              jepa: 10
+              dino: 10
+              resnet50: 20
+              vit: 30
+
+        finetune:
+          early_stop_patience: 10
+    """
+
+    if patience_cfg is None:
+        return None
+
+    if isinstance(patience_cfg, dict):
+        aliases = [method]
+
+        if method == "vit_supervised":
+            aliases.append("vit")
+
+        aliases.append("default")
+
+        for key in aliases:
+            if key in patience_cfg and patience_cfg[key] is not None:
+                return int(patience_cfg[key])
+
+        return None
+
+    return int(patience_cfg)
+
+
+def get_early_stopping_config(
+    cfg: Dict[str, Any],
+    method: str,
+) -> Dict[str, Any]:
+    """
+    Builds early-stopping config from YAML.
+
+    Preferred YAML format:
+        finetune:
+          early_stopping:
+            enabled: true
+            monitor: val_macro_f1
+            mode: max
+            min_delta: 0.0
+            patience:
+              jepa: 10
+              dino: 10
+              resnet50: 20
+              vit: 30
+
+    Backward-compatible YAML format:
+        finetune:
+          early_stop_enabled: true
+          early_stop_metric: val_macro_f1
+          early_stop_mode: max
+          early_stop_min_delta: 0.0
+          early_stop_patience:
+            jepa: 10
+            dino: 10
+            resnet50: 20
+            vit: 30
+    """
+
+    ft_cfg = cfg.get("finetune", {})
+    es_cfg = ft_cfg.get("early_stopping", {})
+
+    if es_cfg is None:
+        es_cfg = {}
+
+    patience_cfg = es_cfg.get(
+        "patience",
+        ft_cfg.get("early_stop_patience", None),
+    )
+
+    patience = _resolve_method_patience(
+        patience_cfg=patience_cfg,
+        method=method,
+    )
+
+    enabled = bool(
+        es_cfg.get(
+            "enabled",
+            ft_cfg.get("early_stop_enabled", patience is not None),
+        )
+    )
+
+    if patience is None:
+        enabled = False
+        patience = 0
+
+    monitor = str(
+        es_cfg.get(
+            "monitor",
+            ft_cfg.get("early_stop_metric", "val_macro_f1"),
+        )
+    )
+
+    mode = str(
+        es_cfg.get(
+            "mode",
+            ft_cfg.get("early_stop_mode", "max"),
+        )
+    ).lower()
+
+    if mode not in {"max", "min"}:
+        raise ValueError(
+            f"Unsupported early stopping mode: {mode}. "
+            "Use 'max' or 'min'."
+        )
+
+    min_delta = float(
+        es_cfg.get(
+            "min_delta",
+            ft_cfg.get("early_stop_min_delta", 0.0),
+        )
+    )
+
+    return {
+        "enabled": enabled,
+        "monitor": monitor,
+        "mode": mode,
+        "min_delta": min_delta,
+        "patience": int(patience),
+    }
+
+
+def _initial_best_score(mode: str) -> float:
+    if mode == "max":
+        return float("-inf")
+
+    if mode == "min":
+        return float("inf")
+
+    raise ValueError(mode)
+
+
+def _is_improvement(
+    score: float,
+    best_score: float,
+    mode: str,
+    min_delta: float,
+) -> bool:
+    if mode == "max":
+        return score > best_score + min_delta
+
+    if mode == "min":
+        return score < best_score - min_delta
+
+    raise ValueError(mode)
 
 
 # --------------------------------------------------
@@ -880,8 +1051,31 @@ def finetune(cfg):
     else:
         scheduler = None
 
+    early_stop_cfg = get_early_stopping_config(
+        cfg=cfg,
+        method=method,
+    )
+
+    logger.info(
+        "Early stopping | "
+        f"enabled={early_stop_cfg['enabled']} | "
+        f"monitor={early_stop_cfg['monitor']} | "
+        f"mode={early_stop_cfg['mode']} | "
+        f"min_delta={early_stop_cfg['min_delta']} | "
+        f"patience={early_stop_cfg['patience']}"
+    )
+
     best_val_macro_f1 = -1.0
     best_test_macro_f1 = -1.0
+
+    best_early_stop_score = _initial_best_score(early_stop_cfg["mode"])
+    best_early_stop_epoch = 0
+    early_stop_counter = 0
+    early_stop_triggered = False
+
+    last_epoch_id = 0
+    last_row: Optional[Dict[str, Any]] = None
+    last_metrics_by_split: Optional[Dict[str, Dict[str, Any]]] = None
 
     for epoch in range(epochs):
         epoch_id = epoch + 1
@@ -958,6 +1152,46 @@ def finetune(cfg):
             "lr_backbone": optimizer.param_groups[0]["lr"],
             "lr_head": optimizer.param_groups[1]["lr"],
         }
+
+        if early_stop_cfg["monitor"] not in row:
+            raise KeyError(
+                f"Early stopping monitor '{early_stop_cfg['monitor']}' "
+                f"was not found in logged metrics. Available keys: {sorted(row.keys())}"
+            )
+
+        early_stop_score = float(row[early_stop_cfg["monitor"]])
+
+        improved_for_early_stop = _is_improvement(
+            score=early_stop_score,
+            best_score=best_early_stop_score,
+            mode=early_stop_cfg["mode"],
+            min_delta=early_stop_cfg["min_delta"],
+        )
+
+        if improved_for_early_stop:
+            best_early_stop_score = early_stop_score
+            best_early_stop_epoch = epoch_id
+            early_stop_counter = 0
+        else:
+            early_stop_counter += 1
+
+        early_stop_will_trigger = (
+            early_stop_cfg["enabled"]
+            and early_stop_cfg["patience"] > 0
+            and early_stop_counter >= early_stop_cfg["patience"]
+        )
+
+        row.update(
+            {
+                "early_stop_monitor": early_stop_cfg["monitor"],
+                "early_stop_score": early_stop_score,
+                "early_stop_best_score": best_early_stop_score,
+                "early_stop_best_epoch": best_early_stop_epoch,
+                "early_stop_patience": early_stop_cfg["patience"],
+                "early_stop_counter": early_stop_counter,
+                "early_stop_triggered": early_stop_will_trigger,
+            }
+        )
 
         append_csv(log_csv, row)
 
@@ -1047,24 +1281,57 @@ def finetune(cfg):
                 },
             )
 
-        if epoch_id == epochs:
-            export_finetune_artifacts(
-                artifact_dir=artifacts_dir,
-                tag=tag,
-                prefix="final",
-                metrics_by_split={
-                    "train": train_metrics,
-                    "val": val_metrics,
-                    "test": test_metrics,
-                },
-                class_names=class_names,
-                summary={
-                    "epoch": epoch_id,
-                    "method": method,
-                    "selection": "final_epoch",
-                    "row": row,
-                },
+        last_epoch_id = epoch_id
+        last_row = row
+        last_metrics_by_split = metrics_by_split
+
+        if early_stop_will_trigger:
+            early_stop_triggered = True
+
+            logger.info(
+                "Early stopping triggered | "
+                f"epoch={epoch_id} | "
+                f"monitor={early_stop_cfg['monitor']} | "
+                f"best_score={best_early_stop_score:.6f} | "
+                f"best_epoch={best_early_stop_epoch} | "
+                f"patience={early_stop_cfg['patience']}"
             )
+
+            break
+
+    if last_metrics_by_split is not None and last_row is not None:
+        export_finetune_artifacts(
+            artifact_dir=artifacts_dir,
+            tag=tag,
+            prefix="final",
+            metrics_by_split=last_metrics_by_split,
+            class_names=class_names,
+            summary={
+                "epoch": last_epoch_id,
+                "method": method,
+                "selection": "early_stopped_final_epoch"
+                if early_stop_triggered
+                else "final_epoch",
+                "early_stopping": {
+                    **early_stop_cfg,
+                    "triggered": early_stop_triggered,
+                    "best_score": best_early_stop_score,
+                    "best_epoch": best_early_stop_epoch,
+                    "stopped_epoch": last_epoch_id
+                    if early_stop_triggered
+                    else None,
+                },
+                "row": last_row,
+            },
+        )
 
     logger.info(f"Best val macro F1: {best_val_macro_f1:.4f}")
     logger.info(f"Best test macro F1: {best_test_macro_f1:.4f}")
+
+    if early_stop_triggered:
+        logger.info(
+            "Training stopped early | "
+            f"stopped_epoch={last_epoch_id} | "
+            f"best_epoch={best_early_stop_epoch} | "
+            f"best_{early_stop_cfg['monitor']}={best_early_stop_score:.6f}"
+        )
