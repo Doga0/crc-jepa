@@ -45,7 +45,7 @@ logging:
 finetune:
   # true  -> ImageNet pretrained ResNet50
   # false -> scratch ResNet50
-  pretrained: true
+  pretrained: false
 
   checkpoint: null
 
