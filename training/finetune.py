@@ -26,6 +26,7 @@ from dataset.crc_loader import (
 from models.jepa.model import init_model as init_jepa_model
 import models.dino.vision_transformer as dino_vit
 from models.resnet50.model import ResNet50Backbone
+from models.vit.model import build_vit_backbone
 
 
 logging.basicConfig(stream=sys.stdout, level=logging.INFO)
@@ -393,6 +394,19 @@ class ResNet50FineTuneModel(nn.Module):
         logits = self.head(feats)
         return logits
 
+
+class ViTFineTuneModel(nn.Module):
+    def __init__(self, backbone: nn.Module, num_classes: int):
+        super().__init__()
+
+        self.backbone = backbone
+        self.head = nn.Linear(backbone.feature_dim, num_classes)
+
+    def forward(self, x):
+        feats = self.backbone(x)
+        logits = self.head(feats)
+        return logits
+
 def load_jepa_finetune_model(cfg, device, num_classes: int):
     patch_size = cfg["mask"]["patch_size"]
     crop_size = cfg["data"]["crop_size"]
@@ -508,10 +522,56 @@ def load_resnet50_finetune_model(cfg, device, num_classes: int):
 
     return model
 
+def load_vit_finetune_model(cfg, device, num_classes: int):
+    vit_cfg = cfg.get("vit", {})
+    meta_cfg = cfg.get("meta", {})
+
+    model_name = vit_cfg.get(
+        "model_name",
+        meta_cfg.get("model_name", "vit_b_16"),
+    )
+
+    logger.info(
+        "Building supervised ViT | "
+        f"model_name={model_name} | "
+        f"pretrained={vit_cfg.get('pretrained', cfg.get('finetune', {}).get('pretrained', True))}"
+    )
+
+    backbone = build_vit_backbone(cfg)
+
+    model = ViTFineTuneModel(
+        backbone=backbone,
+        num_classes=num_classes,
+    )
+
+    # Optional: resume from a supervised ViT fine-tune checkpoint.
+    # Leave finetune.checkpoint empty/None to start from ImageNet-supervised ViT weights.
+    ckpt_path = cfg.get("finetune", {}).get("checkpoint", None)
+
+    if ckpt_path is not None:
+        logger.info(f"Loading ViT fine-tune checkpoint: {ckpt_path}")
+
+        checkpoint = torch.load(
+            ckpt_path,
+            map_location="cpu",
+            weights_only=False,
+        )
+
+        if "model" in checkpoint:
+            state = checkpoint["model"]
+        else:
+            state = checkpoint
+
+        msg = model.load_state_dict(state, strict=False)
+        logger.info(f"Loaded ViT checkpoint: {msg}")
+
+    return model
+
+
 def set_backbone_trainable(model: nn.Module, method: str, trainable: bool):
     if method == "jepa":
         backbone = model.encoder
-    elif method in {"dino", "resnet50"}:
+    elif method in {"dino", "resnet50", "vit", "vit_supervised"}:
         backbone = model.backbone
     else:
         raise ValueError(method)
@@ -529,7 +589,7 @@ def build_optimizer(model, method: str, cfg):
 
     if method == "jepa":
         backbone_params = list(model.encoder.parameters())
-    elif method in {"dino", "resnet50"}:
+    elif method in {"dino", "resnet50", "vit", "vit_supervised"}:
         backbone_params = list(model.backbone.parameters())
     else:
         raise ValueError(method)
@@ -796,8 +856,10 @@ def finetune(cfg):
         model = load_dino_finetune_model(cfg, device, num_classes)
     elif method == "resnet50":
         model = load_resnet50_finetune_model(cfg, device, num_classes)
+    elif method in {"vit", "vit_supervised"}:
+        model = load_vit_finetune_model(cfg, device, num_classes)
     else:
-        raise ValueError("meta.method must be 'jepa' or 'dino' or 'resnet50'")
+        raise ValueError("meta.method must be 'jepa', 'dino', 'resnet50', or 'vit'")
 
     model.to(device)
 
