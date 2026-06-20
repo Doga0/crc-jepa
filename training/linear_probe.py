@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, Optional, Sequence, Tuple
 
 import numpy as np
 import torch
@@ -60,12 +60,142 @@ def unpack_labeled_batch(batch: Any) -> Tuple[torch.Tensor, torch.Tensor]:
     )
 
 
+def _safe_div(num: float, den: float) -> float:
+    return float(num / den) if den > 0 else 0.0
+
+
+def compute_confusion_matrix(
+    preds: torch.Tensor,
+    labels: torch.Tensor,
+    num_classes: int,
+) -> torch.Tensor:
+    """
+    Computes confusion matrix without sklearn.
+
+    Convention:
+        rows    = true labels
+        columns = predicted labels
+    """
+
+    preds = preds.detach().cpu().long().view(-1)
+    labels = labels.detach().cpu().long().view(-1)
+
+    valid = (
+        (labels >= 0)
+        & (labels < num_classes)
+        & (preds >= 0)
+        & (preds < num_classes)
+    )
+
+    labels = labels[valid]
+    preds = preds[valid]
+
+    indices = labels * num_classes + preds
+    cm = torch.bincount(
+        indices,
+        minlength=num_classes * num_classes,
+    ).reshape(num_classes, num_classes)
+
+    return cm.long()
+
+
+def compute_classification_metrics(
+    preds: torch.Tensor,
+    labels: torch.Tensor,
+    num_classes: int,
+    class_names: Optional[Sequence[str]] = None,
+) -> Dict[str, Any]:
+    """
+    Computes overall, macro, per-class metrics and confusion matrix.
+
+    Per-class accuracy is one-vs-rest accuracy:
+        (TP + TN) / (TP + TN + FP + FN)
+
+    Per-class recall is equivalent to class-wise sample accuracy:
+        TP / support
+    """
+
+    cm = compute_confusion_matrix(
+        preds=preds,
+        labels=labels,
+        num_classes=num_classes,
+    )
+
+    total = int(cm.sum().item())
+    correct = int(torch.diag(cm).sum().item())
+
+    per_class: Dict[str, Dict[str, float | int | str]] = {}
+
+    f1s = []
+    precisions = []
+    recalls = []
+
+    for c in range(num_classes):
+        class_name = (
+            str(class_names[c])
+            if class_names is not None and c < len(class_names)
+            else str(c)
+        )
+
+        tp = int(cm[c, c].item())
+        support = int(cm[c, :].sum().item())
+        predicted = int(cm[:, c].sum().item())
+
+        fn = support - tp
+        fp = predicted - tp
+        tn = total - tp - fp - fn
+
+        precision = _safe_div(tp, tp + fp)
+        recall = _safe_div(tp, tp + fn)
+        f1 = _safe_div(2.0 * precision * recall, precision + recall)
+        accuracy = _safe_div(tp + tn, total)
+
+        per_class[class_name] = {
+            "class_index": c,
+            "class_name": class_name,
+            "support": support,
+            "predicted": predicted,
+            "tp": tp,
+            "fp": fp,
+            "fn": fn,
+            "tn": tn,
+            "precision": precision,
+            "recall": recall,
+            "f1": f1,
+            "accuracy": accuracy,
+        }
+
+        # Keep the old behavior: macro metrics ignore absent classes.
+        if support > 0:
+            precisions.append(precision)
+            recalls.append(recall)
+            f1s.append(f1)
+
+    macro_precision = float(np.mean(precisions)) if len(precisions) > 0 else 0.0
+    macro_recall = float(np.mean(recalls)) if len(recalls) > 0 else 0.0
+    macro_f1 = float(np.mean(f1s)) if len(f1s) > 0 else 0.0
+    balanced_acc = macro_recall
+    overall_acc = _safe_div(correct, total)
+
+    return {
+        "accuracy": overall_acc,
+        "macro_precision": macro_precision,
+        "macro_recall": macro_recall,
+        "macro_f1": macro_f1,
+        "balanced_accuracy": balanced_acc,
+        "confusion_matrix": cm.tolist(),
+        "per_class": per_class,
+    }
+
+
 def compute_macro_f1_and_balanced_accuracy(
     preds: torch.Tensor,
     labels: torch.Tensor,
     num_classes: int,
 ) -> Tuple[float, float]:
     """
+    Backward-compatible helper.
+
     Computes:
         - macro F1
         - balanced accuracy
@@ -73,37 +203,13 @@ def compute_macro_f1_and_balanced_accuracy(
     Does not require sklearn.
     """
 
-    preds = preds.cpu()
-    labels = labels.cpu()
+    metrics = compute_classification_metrics(
+        preds=preds,
+        labels=labels,
+        num_classes=num_classes,
+    )
 
-    f1s = []
-    recalls = []
-
-    for c in range(num_classes):
-        pred_c = preds == c
-        label_c = labels == c
-
-        support = label_c.sum().item()
-
-        if support == 0:
-            continue
-
-        tp = (pred_c & label_c).sum().item()
-        fp = (pred_c & (~label_c)).sum().item()
-        fn = ((~pred_c) & label_c).sum().item()
-
-        precision = tp / (tp + fp + 1e-12)
-        recall = tp / (tp + fn + 1e-12)
-
-        f1 = 2.0 * precision * recall / (precision + recall + 1e-12)
-
-        f1s.append(f1)
-        recalls.append(recall)
-
-    macro_f1 = float(np.mean(f1s)) if len(f1s) > 0 else 0.0
-    balanced_acc = float(np.mean(recalls)) if len(recalls) > 0 else 0.0
-
-    return macro_f1, balanced_acc
+    return metrics["macro_f1"], metrics["balanced_accuracy"]
 
 
 @torch.no_grad()
@@ -220,7 +326,8 @@ def evaluate_linear_head_from_features(
     num_classes: int,
     device: torch.device,
     batch_size: int = 512,
-) -> Dict[str, float]:
+    class_names: Optional[Sequence[str]] = None,
+) -> Dict[str, Any]:
     """
     Evaluates linear probe on cached test features.
     """
@@ -266,17 +373,22 @@ def evaluate_linear_head_from_features(
     all_preds = torch.cat(all_preds, dim=0)
     all_labels = torch.cat(all_labels, dim=0)
 
-    macro_f1, balanced_acc = compute_macro_f1_and_balanced_accuracy(
+    metrics = compute_classification_metrics(
         preds=all_preds,
         labels=all_labels,
         num_classes=num_classes,
+        class_names=class_names,
     )
 
     return {
         "probe_loss": total_loss / max(total, 1),
         "probe_acc": correct / max(total, 1),
-        "probe_macro_f1": macro_f1,
-        "probe_balanced_acc": balanced_acc,
+        "probe_macro_f1": metrics["macro_f1"],
+        "probe_balanced_acc": metrics["balanced_accuracy"],
+        "probe_macro_precision": metrics["macro_precision"],
+        "probe_macro_recall": metrics["macro_recall"],
+        "probe_confusion_matrix": metrics["confusion_matrix"],
+        "probe_per_class_metrics": metrics["per_class"],
     }
 
 
@@ -288,7 +400,8 @@ def train_and_eval_linear_probe(
     device: torch.device,
     args: Dict[str, Any],
     logger=None,
-) -> Dict[str, float]:
+    class_names: Optional[Sequence[str]] = None,
+) -> Dict[str, Any]:
     """
     Main function called from pretrain.py.
 
@@ -298,6 +411,7 @@ def train_and_eval_linear_probe(
         3. Extract test features from CRC-VAL-HE-7K.
         4. Train linear head.
         5. Evaluate macro F1 / balanced accuracy / acc / loss.
+        6. Return class-wise metrics and confusion matrix.
 
     This matches your pretraining monitoring protocol.
     """
@@ -360,6 +474,7 @@ def train_and_eval_linear_probe(
         num_classes=num_classes,
         device=device,
         batch_size=int(probe_cfg.get("eval_batch_size", probe_cfg.get("batch_size", 512))),
+        class_names=class_names,
     )
 
     if logger is not None:
@@ -368,7 +483,20 @@ def train_and_eval_linear_probe(
             f"loss={result['probe_loss']:.4f} | "
             f"acc={result['probe_acc']:.4f} | "
             f"macro_f1={result['probe_macro_f1']:.4f} | "
-            f"balanced_acc={result['probe_balanced_acc']:.4f}"
+            f"balanced_acc={result['probe_balanced_acc']:.4f} | "
+            f"macro_precision={result['probe_macro_precision']:.4f} | "
+            f"macro_recall={result['probe_macro_recall']:.4f}"
         )
+
+        logger.info("Linear probe per-class metrics:")
+        for class_name, metrics in result["probe_per_class_metrics"].items():
+            logger.info(
+                f"  {class_name} | "
+                f"support={metrics['support']} | "
+                f"precision={metrics['precision']:.4f} | "
+                f"recall={metrics['recall']:.4f} | "
+                f"f1={metrics['f1']:.4f} | "
+                f"accuracy={metrics['accuracy']:.4f}"
+            )
 
     return result

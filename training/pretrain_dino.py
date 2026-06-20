@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import copy
 import csv
+import json
 import logging
 import math
 import os
@@ -50,6 +51,8 @@ def append_epoch_metrics_csv(path: str, row: dict):
         "val_ssl_loss_combined",
         "probe_macro_f1",
         "probe_balanced_acc",
+        "probe_macro_precision",
+        "probe_macro_recall",
         "probe_acc",
         "probe_loss",
     ]
@@ -64,6 +67,123 @@ def append_epoch_metrics_csv(path: str, row: dict):
 
         clean_row = {k: row.get(k, "") for k in fieldnames}
         writer.writerow(clean_row)
+
+
+
+def _json_safe(obj):
+    """Converts torch/numpy values to plain Python values for JSON export."""
+
+    if isinstance(obj, dict):
+        return {str(k): _json_safe(v) for k, v in obj.items()}
+
+    if isinstance(obj, (list, tuple)):
+        return [_json_safe(v) for v in obj]
+
+    if isinstance(obj, np.ndarray):
+        return obj.tolist()
+
+    if isinstance(obj, np.integer):
+        return int(obj)
+
+    if isinstance(obj, np.floating):
+        return float(obj)
+
+    if isinstance(obj, torch.Tensor):
+        return obj.detach().cpu().tolist()
+
+    return obj
+
+
+def save_linear_probe_artifacts(
+    folder: str,
+    tag: str,
+    split_name: str,
+    result: dict,
+    class_names: list[str],
+    logger=None,
+) -> None:
+    """
+    Saves detailed linear-probe outputs for best/final/epoch checkpoints.
+
+    Files:
+        - <tag>-<split_name>.json
+        - <tag>-<split_name>-confusion-matrix.csv
+        - <tag>-<split_name>-per-class-metrics.csv
+
+    Confusion matrix convention:
+        rows    = true labels
+        columns = predicted labels
+    """
+
+    cm = result.get("probe_confusion_matrix")
+    per_class = result.get("probe_per_class_metrics")
+
+    if cm is None or per_class is None:
+        return
+
+    artifact_dir = os.path.join(folder, "linear_probe_artifacts")
+    os.makedirs(artifact_dir, exist_ok=True)
+
+    base_path = os.path.join(artifact_dir, f"{tag}-{split_name}")
+
+    payload = {
+        "split_name": split_name,
+        "class_names": class_names,
+        "summary": {
+            "probe_loss": result.get("probe_loss"),
+            "probe_acc": result.get("probe_acc"),
+            "probe_macro_f1": result.get("probe_macro_f1"),
+            "probe_balanced_acc": result.get("probe_balanced_acc"),
+            "probe_macro_precision": result.get("probe_macro_precision"),
+            "probe_macro_recall": result.get("probe_macro_recall"),
+        },
+        "confusion_matrix": cm,
+        "per_class_metrics": per_class,
+    }
+
+    with open(base_path + ".json", "w", encoding="utf-8") as f:
+        json.dump(_json_safe(payload), f, indent=2, ensure_ascii=False)
+
+    with open(base_path + "-confusion-matrix.csv", "w", newline="", encoding="utf-8") as f:
+        writer = csv.writer(f)
+        writer.writerow(["true/pred", *class_names])
+
+        for i, row in enumerate(cm):
+            class_name = class_names[i] if i < len(class_names) else str(i)
+            writer.writerow([class_name, *row])
+
+    metric_fields = [
+        "class_index",
+        "class_name",
+        "support",
+        "predicted",
+        "tp",
+        "fp",
+        "fn",
+        "tn",
+        "precision",
+        "recall",
+        "f1",
+        "accuracy",
+    ]
+
+    with open(base_path + "-per-class-metrics.csv", "w", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(f, fieldnames=metric_fields)
+        writer.writeheader()
+
+        for i, class_name in enumerate(class_names):
+            metrics = per_class.get(class_name, per_class.get(str(i), {}))
+            row = {k: metrics.get(k, "") for k in metric_fields}
+            row["class_index"] = metrics.get("class_index", i)
+            row["class_name"] = metrics.get("class_name", class_name)
+            writer.writerow(row)
+
+    if logger is not None:
+        logger.info(
+            f"Saved DINO linear-probe artifacts: {base_path}.json, "
+            f"{base_path}-confusion-matrix.csv, "
+            f"{base_path}-per-class-metrics.csv"
+        )
 
 
 # --------------------------------------------------
@@ -517,14 +637,16 @@ def pretrain(args, resume_preempt=False):
         probe_result = {
             "probe_macro_f1": "",
             "probe_balanced_acc": "",
+            "probe_macro_precision": "",
+            "probe_macro_recall": "",
             "probe_acc": "",
             "probe_loss": "",
         }
 
         should_run_probe = False
 
-        if enable_linear_probe and probe_every > 0:
-            if epoch_id % probe_every == 0:
+        if enable_linear_probe:
+            if probe_every > 0 and epoch_id % probe_every == 0:
                 should_run_probe = True
 
             if run_probe_at_last_epoch and epoch_id == num_epochs:
@@ -541,6 +663,16 @@ def pretrain(args, resume_preempt=False):
                 num_classes=num_classes,
                 device=device,
                 args=args,
+                logger=logger,
+                class_names=class_names,
+            )
+
+            save_linear_probe_artifacts(
+                folder=folder,
+                tag=tag,
+                split_name=f"epoch-{epoch_id:04d}",
+                result=probe_result,
+                class_names=class_names,
                 logger=logger,
             )
 
@@ -561,6 +693,26 @@ def pretrain(args, resume_preempt=False):
             if probe_result["probe_macro_f1"] > best_probe_macro_f1:
                 best_probe_macro_f1 = probe_result["probe_macro_f1"]
                 is_best_probe = True
+
+        if is_best_probe:
+            save_linear_probe_artifacts(
+                folder=folder,
+                tag=tag,
+                split_name="best",
+                result=probe_result,
+                class_names=class_names,
+                logger=logger,
+            )
+
+        if epoch_id == num_epochs and isinstance(probe_result.get("probe_macro_f1"), float):
+            save_linear_probe_artifacts(
+                folder=folder,
+                tag=tag,
+                split_name="final",
+                result=probe_result,
+                class_names=class_names,
+                logger=logger,
+            )
 
         save_checkpoint(
             epoch=epoch_id,

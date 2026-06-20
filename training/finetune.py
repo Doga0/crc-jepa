@@ -1,11 +1,12 @@
 from __future__ import annotations
 
 import csv
+import json
 import logging
 import os
 import sys
 from pathlib import Path
-from typing import Dict, Tuple
+from typing import Any, Dict, Optional, Sequence, Tuple
 
 import numpy as np
 import torch
@@ -32,48 +33,134 @@ logger = logging.getLogger()
 
 
 # --------------------------------------------------
-# Metrics
+# Metrics / artifact export
 # --------------------------------------------------
+def _safe_div(num: float, den: float) -> float:
+    return float(num / den) if den > 0 else 0.0
+
+
+def compute_confusion_matrix(
+    preds: torch.Tensor,
+    labels: torch.Tensor,
+    num_classes: int,
+) -> torch.Tensor:
+    """
+    Computes confusion matrix without sklearn.
+
+    Convention:
+        rows    = true labels
+        columns = predicted labels
+    """
+
+    preds = preds.detach().cpu().long().view(-1)
+    labels = labels.detach().cpu().long().view(-1)
+
+    valid = (
+        (labels >= 0)
+        & (labels < num_classes)
+        & (preds >= 0)
+        & (preds < num_classes)
+    )
+
+    labels = labels[valid]
+    preds = preds[valid]
+
+    indices = labels * num_classes + preds
+    cm = torch.bincount(
+        indices,
+        minlength=num_classes * num_classes,
+    ).reshape(num_classes, num_classes)
+
+    return cm.long()
+
+
 def compute_metrics(
     preds: torch.Tensor,
     labels: torch.Tensor,
     num_classes: int,
-) -> Dict[str, float]:
-    preds = preds.cpu()
-    labels = labels.cpu()
+    class_names: Optional[Sequence[str]] = None,
+) -> Dict[str, Any]:
+    """
+    Computes overall, macro, per-class metrics and confusion matrix.
 
-    acc = (preds == labels).float().mean().item()
+    Per-class accuracy is one-vs-rest accuracy:
+        (TP + TN) / (TP + TN + FP + FN)
+
+    Per-class recall is equivalent to class-wise sample accuracy:
+        TP / support
+    """
+
+    cm = compute_confusion_matrix(
+        preds=preds,
+        labels=labels,
+        num_classes=num_classes,
+    )
+
+    total = int(cm.sum().item())
+    correct = int(torch.diag(cm).sum().item())
 
     f1s = []
+    precisions = []
     recalls = []
 
+    per_class: Dict[str, Dict[str, float | int | str]] = {}
+
     for c in range(num_classes):
-        pred_c = preds == c
-        label_c = labels == c
+        class_name = (
+            str(class_names[c])
+            if class_names is not None and c < len(class_names)
+            else str(c)
+        )
 
-        support = label_c.sum().item()
+        tp = int(cm[c, c].item())
+        support = int(cm[c, :].sum().item())
+        predicted = int(cm[:, c].sum().item())
 
-        if support == 0:
-            continue
+        fn = support - tp
+        fp = predicted - tp
+        tn = total - tp - fp - fn
 
-        tp = (pred_c & label_c).sum().item()
-        fp = (pred_c & (~label_c)).sum().item()
-        fn = ((~pred_c) & label_c).sum().item()
+        precision = _safe_div(tp, tp + fp)
+        recall = _safe_div(tp, tp + fn)
+        f1 = _safe_div(2.0 * precision * recall, precision + recall)
+        accuracy = _safe_div(tp + tn, total)
 
-        precision = tp / (tp + fp + 1e-12)
-        recall = tp / (tp + fn + 1e-12)
-        f1 = 2.0 * precision * recall / (precision + recall + 1e-12)
+        per_class[class_name] = {
+            "class_index": c,
+            "class_name": class_name,
+            "support": support,
+            "predicted": predicted,
+            "tp": tp,
+            "fp": fp,
+            "fn": fn,
+            "tn": tn,
+            "precision": precision,
+            "recall": recall,
+            "f1": f1,
+            "accuracy": accuracy,
+        }
 
-        f1s.append(f1)
-        recalls.append(recall)
+        # Keep macro behavior consistent with previous implementation:
+        # absent classes are ignored.
+        if support > 0:
+            precisions.append(precision)
+            recalls.append(recall)
+            f1s.append(f1)
 
+    macro_precision = float(np.mean(precisions)) if len(precisions) > 0 else 0.0
+    macro_recall = float(np.mean(recalls)) if len(recalls) > 0 else 0.0
     macro_f1 = float(np.mean(f1s)) if len(f1s) > 0 else 0.0
-    balanced_acc = float(np.mean(recalls)) if len(recalls) > 0 else 0.0
+    balanced_acc = macro_recall
+    acc = _safe_div(correct, total)
 
     return {
         "acc": acc,
+        "macro_precision": macro_precision,
+        "macro_recall": macro_recall,
         "macro_f1": macro_f1,
         "balanced_acc": balanced_acc,
+        "confusion_matrix": cm.tolist(),
+        "per_class_metrics": per_class,
     }
 
 
@@ -84,14 +171,20 @@ def append_csv(path: str, row: dict):
         "epoch",
         "train_loss",
         "train_acc",
+        "train_macro_precision",
+        "train_macro_recall",
         "train_macro_f1",
         "train_balanced_acc",
         "val_loss",
         "val_acc",
+        "val_macro_precision",
+        "val_macro_recall",
         "val_macro_f1",
         "val_balanced_acc",
         "test_loss",
         "test_acc",
+        "test_macro_precision",
+        "test_macro_recall",
         "test_macro_f1",
         "test_balanced_acc",
         "lr_backbone",
@@ -107,6 +200,157 @@ def append_csv(path: str, row: dict):
             writer.writeheader()
 
         writer.writerow({k: row.get(k, "") for k in fieldnames})
+
+
+def _json_safe(value: Any) -> Any:
+    if isinstance(value, torch.Tensor):
+        return value.detach().cpu().tolist()
+    if isinstance(value, np.ndarray):
+        return value.tolist()
+    if isinstance(value, (np.integer,)):
+        return int(value)
+    if isinstance(value, (np.floating,)):
+        return float(value)
+    if isinstance(value, dict):
+        return {str(k): _json_safe(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json_safe(v) for v in value]
+    return value
+
+
+def _write_json(path: str, payload: Dict[str, Any]) -> None:
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(
+            _json_safe(payload),
+            f,
+            indent=2,
+            ensure_ascii=False,
+        )
+
+
+def _write_confusion_matrix_csv(
+    path: str,
+    confusion_matrix: Sequence[Sequence[int]],
+    class_names: Sequence[str],
+) -> None:
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+
+    with open(path, "w", newline="", encoding="utf-8") as f:
+        writer = csv.writer(f)
+        writer.writerow(["true/pred", *class_names])
+
+        for class_name, row in zip(class_names, confusion_matrix):
+            writer.writerow([class_name, *row])
+
+
+def _write_per_class_metrics_csv(
+    path: str,
+    per_class_metrics: Dict[str, Dict[str, Any]],
+) -> None:
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+
+    fieldnames = [
+        "class_index",
+        "class_name",
+        "support",
+        "predicted",
+        "tp",
+        "fp",
+        "fn",
+        "tn",
+        "precision",
+        "recall",
+        "f1",
+        "accuracy",
+    ]
+
+    rows = sorted(
+        per_class_metrics.values(),
+        key=lambda row: int(row["class_index"]),
+    )
+
+    with open(path, "w", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(f, fieldnames=fieldnames)
+        writer.writeheader()
+
+        for row in rows:
+            writer.writerow({k: row.get(k, "") for k in fieldnames})
+
+
+def export_finetune_artifacts(
+    artifact_dir: str,
+    tag: str,
+    prefix: str,
+    metrics_by_split: Dict[str, Dict[str, Any]],
+    class_names: Sequence[str],
+    summary: Optional[Dict[str, Any]] = None,
+) -> None:
+    """
+    Writes detailed metrics for fine-tuning.
+
+    For each split, this exports:
+        - JSON summary
+        - confusion matrix CSV
+        - per-class precision / recall / f1 / accuracy CSV
+    """
+
+    os.makedirs(artifact_dir, exist_ok=True)
+
+    payload = {
+        "tag": tag,
+        "prefix": prefix,
+        "class_names": list(class_names),
+        "summary": summary or {},
+        "splits": metrics_by_split,
+    }
+
+    _write_json(
+        os.path.join(artifact_dir, f"{tag}-{prefix}.json"),
+        payload,
+    )
+
+    for split_name, metrics in metrics_by_split.items():
+        cm = metrics.get("confusion_matrix", None)
+        per_class = metrics.get("per_class_metrics", None)
+
+        if cm is not None:
+            _write_confusion_matrix_csv(
+                os.path.join(
+                    artifact_dir,
+                    f"{tag}-{prefix}-{split_name}-confusion-matrix.csv",
+                ),
+                cm,
+                class_names,
+            )
+
+        if per_class is not None:
+            _write_per_class_metrics_csv(
+                os.path.join(
+                    artifact_dir,
+                    f"{tag}-{prefix}-{split_name}-per-class-metrics.csv",
+                ),
+                per_class,
+            )
+
+
+def log_per_class_metrics(
+    split_name: str,
+    metrics: Dict[str, Any],
+    logger: logging.Logger,
+) -> None:
+    logger.info(f"Fine-tune {split_name} per-class metrics:")
+
+    for class_name, row in metrics.get("per_class_metrics", {}).items():
+        logger.info(
+            f"  {class_name} | "
+            f"support={row['support']} | "
+            f"precision={row['precision']:.4f} | "
+            f"recall={row['recall']:.4f} | "
+            f"f1={row['f1']:.4f} | "
+            f"accuracy={row['accuracy']:.4f}"
+        )
 
 
 # --------------------------------------------------
@@ -438,6 +682,7 @@ def run_one_epoch(
     use_bfloat16: bool,
     train: bool,
     desc: str,
+    class_names: Optional[Sequence[str]] = None,
 ):
     if train:
         model.train()
@@ -508,6 +753,7 @@ def run_one_epoch(
         preds=all_preds,
         labels=all_labels,
         num_classes=model.head.out_features,
+        class_names=class_names,
     )
 
     metrics["loss"] = total_loss / max(total, 1)
@@ -532,6 +778,7 @@ def finetune(cfg):
     os.makedirs(output_dir, exist_ok=True)
 
     log_csv = os.path.join(output_dir, f"{tag}-finetune.csv")
+    artifacts_dir = os.path.join(output_dir, "finetune_artifacts")
     latest_path = os.path.join(output_dir, f"{tag}-finetune-latest.pt")
     best_val_path = os.path.join(output_dir, f"{tag}-finetune-best-val.pt")
     best_test_path = os.path.join(output_dir, f"{tag}-finetune-best-test.pt")
@@ -592,6 +839,7 @@ def finetune(cfg):
             use_bfloat16=use_bfloat16,
             train=True,
             desc=f"Fine-tune train {epoch_id}/{epochs}",
+            class_names=class_names,
         )
 
         val_metrics = run_one_epoch(
@@ -603,6 +851,7 @@ def finetune(cfg):
             use_bfloat16=use_bfloat16,
             train=False,
             desc=f"Fine-tune val {epoch_id}/{epochs}",
+            class_names=class_names,
         )
 
         test_metrics = run_one_epoch(
@@ -614,6 +863,7 @@ def finetune(cfg):
             use_bfloat16=use_bfloat16,
             train=False,
             desc=f"Fine-tune test {epoch_id}/{epochs}",
+            class_names=class_names,
         )
 
         if scheduler is not None:
@@ -624,16 +874,22 @@ def finetune(cfg):
 
             "train_loss": train_metrics["loss"],
             "train_acc": train_metrics["acc"],
+            "train_macro_precision": train_metrics["macro_precision"],
+            "train_macro_recall": train_metrics["macro_recall"],
             "train_macro_f1": train_metrics["macro_f1"],
             "train_balanced_acc": train_metrics["balanced_acc"],
 
             "val_loss": val_metrics["loss"],
             "val_acc": val_metrics["acc"],
+            "val_macro_precision": val_metrics["macro_precision"],
+            "val_macro_recall": val_metrics["macro_recall"],
             "val_macro_f1": val_metrics["macro_f1"],
             "val_balanced_acc": val_metrics["balanced_acc"],
 
             "test_loss": test_metrics["loss"],
             "test_acc": test_metrics["acc"],
+            "test_macro_precision": test_metrics["macro_precision"],
+            "test_macro_recall": test_metrics["macro_recall"],
             "test_macro_f1": test_metrics["macro_f1"],
             "test_balanced_acc": test_metrics["balanced_acc"],
 
@@ -652,12 +908,36 @@ def finetune(cfg):
             f"test_bal_acc={row['test_balanced_acc']:.4f}"
         )
 
+        log_per_class_metrics("val", val_metrics, logger)
+        log_per_class_metrics("test", test_metrics, logger)
+
+        metrics_by_split = {
+            "train": train_metrics,
+            "val": val_metrics,
+            "test": test_metrics,
+        }
+
+        export_finetune_artifacts(
+            artifact_dir=artifacts_dir,
+            tag=tag,
+            prefix=f"epoch-{epoch_id:04d}",
+            metrics_by_split=metrics_by_split,
+            class_names=class_names,
+            summary={
+                "epoch": epoch_id,
+                "method": method,
+                "selection": "epoch",
+                "row": row,
+            },
+        )
+
         save_dict = {
             "method": method,
             "model": model.state_dict(),
             "epoch": epoch_id,
             "class_names": class_names,
             "metrics": row,
+            "detailed_metrics": _json_safe(metrics_by_split),
             "config": cfg,
         }
 
@@ -667,9 +947,62 @@ def finetune(cfg):
             best_val_macro_f1 = row["val_macro_f1"]
             torch.save(save_dict, best_val_path)
 
+            export_finetune_artifacts(
+                artifact_dir=artifacts_dir,
+                tag=tag,
+                prefix="best-val",
+                metrics_by_split={
+                    "val": val_metrics,
+                    "test": test_metrics,
+                },
+                class_names=class_names,
+                summary={
+                    "epoch": epoch_id,
+                    "method": method,
+                    "selection": "best_val_macro_f1",
+                    "row": row,
+                },
+            )
+
         if row["test_macro_f1"] > best_test_macro_f1:
             best_test_macro_f1 = row["test_macro_f1"]
             torch.save(save_dict, best_test_path)
+
+            export_finetune_artifacts(
+                artifact_dir=artifacts_dir,
+                tag=tag,
+                prefix="best-test",
+                metrics_by_split={
+                    "val": val_metrics,
+                    "test": test_metrics,
+                },
+                class_names=class_names,
+                summary={
+                    "epoch": epoch_id,
+                    "method": method,
+                    "selection": "best_test_macro_f1",
+                    "row": row,
+                },
+            )
+
+        if epoch_id == epochs:
+            export_finetune_artifacts(
+                artifact_dir=artifacts_dir,
+                tag=tag,
+                prefix="final",
+                metrics_by_split={
+                    "train": train_metrics,
+                    "val": val_metrics,
+                    "test": test_metrics,
+                },
+                class_names=class_names,
+                summary={
+                    "epoch": epoch_id,
+                    "method": method,
+                    "selection": "final_epoch",
+                    "row": row,
+                },
+            )
 
     logger.info(f"Best val macro F1: {best_val_macro_f1:.4f}")
     logger.info(f"Best test macro F1: {best_test_macro_f1:.4f}")
