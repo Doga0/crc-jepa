@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import copy
 import csv
 import json
 import logging
@@ -12,26 +11,18 @@ import yaml
 
 import numpy as np
 import torch
-from torch import nn
-import torch.nn.functional as F
 from tqdm.auto import tqdm
 
 from dataset.crc_loader import make_crc_ssl_and_probe_loaders
 from training.linear_probe import train_and_eval_linear_probe
 from training.logging import AverageMeter, gpu_timer
-from models.dino.model import *
+from models.dino.model import DINOLoss, DinoEncoderAdapter, init_dino_models
 
 
 # --
-log_timings = True
 log_freq = 10
 checkpoint_freq = 50
 # --
-
-_GLOBAL_SEED = 0
-np.random.seed(_GLOBAL_SEED)
-torch.manual_seed(_GLOBAL_SEED)
-torch.backends.cudnn.benchmark = True
 
 logging.basicConfig(stream=sys.stdout, level=logging.INFO)
 logger = logging.getLogger()
@@ -47,8 +38,6 @@ def append_epoch_metrics_csv(path: str, row: dict):
         "epoch",
         "train_ssl_loss",
         "val_ssl_loss_nct",
-        "val_ssl_loss_tcga",
-        "val_ssl_loss_combined",
         "probe_macro_f1",
         "probe_balanced_acc",
         "probe_macro_precision",
@@ -361,7 +350,7 @@ def pretrain(args, resume_preempt=False):
     # --------------------------------------------------
     (
         train_loader,
-        ssl_val_loaders,
+        ssl_val_loader,
         probe_train_loader,
         probe_test_loader,
         class_names,
@@ -580,56 +569,19 @@ def pretrain(args, resume_preempt=False):
         logger.info(f"DINO epoch {epoch_id} train_ssl_loss={train_ssl_loss:.4f}")
 
         # --------------------------------------------------
-        # SSL validation
+        # SSL validation (held-out NCT split)
         # --------------------------------------------------
-        pretrain_dataset = args["data"].get("pretrain_dataset", "nct_tcga").lower()
-
-        val_ssl_loss_nct = None
-        val_ssl_loss_tcga = None
-        val_ssl_loss_combined = None
-        nct_val_count = 0
-        tcga_val_count = 0
-
-        if pretrain_dataset in {"nct", "nct_tcga"}:
-            val_ssl_loss_nct, nct_val_count = evaluate_dino_loss(
-                student=student,
-                teacher=teacher,
-                dino_loss=dino_loss,
-                loader=ssl_val_loaders["nct"],
-                device=device,
-                epoch=epoch,
-                use_bfloat16=use_bfloat16,
-            )
-
-        if pretrain_dataset in {"tcga", "nct_tcga"}:
-            val_ssl_loss_tcga, tcga_val_count = evaluate_dino_loss(
-                student=student,
-                teacher=teacher,
-                dino_loss=dino_loss,
-                loader=ssl_val_loaders["tcga"],
-                device=device,
-                epoch=epoch,
-                use_bfloat16=use_bfloat16,
-            )
-
-        if pretrain_dataset == "nct":
-            val_ssl_loss_combined = val_ssl_loss_nct
-
-        elif pretrain_dataset == "tcga":
-            val_ssl_loss_combined = val_ssl_loss_tcga
-
-        elif pretrain_dataset == "nct_tcga":
-            val_ssl_loss_combined = (
-                val_ssl_loss_nct * nct_val_count
-                + val_ssl_loss_tcga * tcga_val_count
-            ) / max(nct_val_count + tcga_val_count, 1)
-
-        logger.info(
-            "DINO SSL validation | "
-            f"NCT={val_ssl_loss_nct if val_ssl_loss_nct is not None else 'NA'} | "
-            f"TCGA={val_ssl_loss_tcga if val_ssl_loss_tcga is not None else 'NA'} | "
-            f"combined={val_ssl_loss_combined if val_ssl_loss_combined is not None else 'NA'}"
+        val_ssl_loss_nct, _ = evaluate_dino_loss(
+            student=student,
+            teacher=teacher,
+            dino_loss=dino_loss,
+            loader=ssl_val_loader,
+            device=device,
+            epoch=epoch,
+            use_bfloat16=use_bfloat16,
         )
+
+        logger.info(f"DINO SSL validation | NCT={val_ssl_loss_nct:.4f}")
 
         # --------------------------------------------------
         # Linear probe
@@ -680,8 +632,6 @@ def pretrain(args, resume_preempt=False):
             "epoch": epoch_id,
             "train_ssl_loss": train_ssl_loss,
             "val_ssl_loss_nct": val_ssl_loss_nct,
-            "val_ssl_loss_tcga": val_ssl_loss_tcga,
-            "val_ssl_loss_combined": val_ssl_loss_combined,
             **probe_result,
         }
 

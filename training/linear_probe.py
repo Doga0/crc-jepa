@@ -188,30 +188,6 @@ def compute_classification_metrics(
     }
 
 
-def compute_macro_f1_and_balanced_accuracy(
-    preds: torch.Tensor,
-    labels: torch.Tensor,
-    num_classes: int,
-) -> Tuple[float, float]:
-    """
-    Backward-compatible helper.
-
-    Computes:
-        - macro F1
-        - balanced accuracy
-
-    Does not require sklearn.
-    """
-
-    metrics = compute_classification_metrics(
-        preds=preds,
-        labels=labels,
-        num_classes=num_classes,
-    )
-
-    return metrics["macro_f1"], metrics["balanced_accuracy"]
-
-
 @torch.no_grad()
 def extract_features(
     encoder: nn.Module,

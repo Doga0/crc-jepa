@@ -9,7 +9,6 @@ from typing import List, Sequence, Tuple
 import numpy as np
 import torch
 import torchvision.transforms as T
-import torchvision.transforms.functional as TF
 from PIL import Image
 
 
@@ -295,23 +294,4 @@ def build_ssl_transform(cfg: dict, mode: str = "jepa") -> T.Compose:
         *base_augs,
         T.ToTensor(),
         normalize,
-    ])
-
-
-def build_eval_transform(image_size: int, mean: List[float], std: List[float]) -> T.Compose:
-    """Minimal deterministic transform for evaluation / feature extraction.
-
-    Args:
-        image_size: Target spatial resolution.
-        mean:       Per-channel normalisation mean.
-        std:        Per-channel normalisation std.
-
-    Returns:
-        A ``torchvision.transforms.Compose`` object.
-    """
-    return T.Compose([
-        T.Resize(image_size),
-        T.CenterCrop(image_size),
-        T.ToTensor(),
-        T.Normalize(mean=mean, std=std),
     ])

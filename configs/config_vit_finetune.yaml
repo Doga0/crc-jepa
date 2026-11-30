@@ -1,0 +1,143 @@
+meta:
+  seed: 42
+  deterministic: false
+  method: vit
+  model_name: vit_b_16
+  use_bfloat16: true
+
+# --------------------------------------------------
+# Dataset / dataloader
+# --------------------------------------------------
+data:
+  batch_size: 512
+  num_workers: 12
+  pin_mem: true
+
+  crop_size: 224
+  image_size: 224
+  crop_scale:
+    - 0.3
+    - 1.0
+
+  use_horizontal_flip: true
+  use_vertical_flip: true
+  use_color_distortion: false
+  color_jitter_strength: 0.0
+  use_gaussian_blur: false
+
+  image_column: image
+  label_column: label
+  num_classes: 9
+
+  # NCT-CRC-HE from Hugging Face
+  nct_hf_dataset: 1aurent/NCT-CRC-HE
+  nct_hf_split: NCT_CRC_HE_100K
+  nct_hf_revision: 97765ecb14bf11ce7bb8779a1097d187844a67cb
+
+  # Use the same SSL split as JEPA/DINO so train/val split is comparable.
+  nct_ssl_val_size: 10000
+  nct_ssl_val_ratio: 0.1
+  nct_ssl_split_seed: 42
+  nct_ssl_split_json: splits/nct_ssl_split.json
+
+  # External test set
+  crc_val_hf_dataset: 1aurent/NCT-CRC-HE
+  crc_val_hf_split: CRC_VAL_HE_7K
+  crc_val_hf_revision: 97765ecb14bf11ce7bb8779a1097d187844a67cb
+
+# --------------------------------------------------
+# Supervised ViT backbone
+# --------------------------------------------------
+vit:
+  model_name: vit_b_16
+  pretrained: false
+  weights: null
+  image_size: 224
+
+# --------------------------------------------------
+# Fine-tuning
+# --------------------------------------------------
+finetune:
+  # The ViT-B/16 is trained from scratch (vit.pretrained: false).
+  # Set a path here only to load a previous supervised ViT checkpoint.
+  checkpoint: null
+
+  epochs: 300
+
+  early_stopping:
+    enabled: true
+    monitor: val_macro_f1
+    mode: max
+    min_delta: 0.0
+    patience: 25
+
+  batch_size: 512
+
+  backbone_lr: 3.0e-4
+  head_lr: 3.0e-4
+  weight_decay: 5.0e-2
+
+  freeze_backbone_epochs: 0
+  use_cosine_scheduler: true
+
+  # Optional train subset limit. Use null for full NCT SSL train split.
+  max_train_samples: null
+  seed: 42
+
+  pretrained: false
+
+# --------------------------------------------------
+# Logging / artifacts
+# --------------------------------------------------
+logging:
+  folder: logs/finetune_vit
+  write_tag: vit_b16_supervised_finetune
+  batch_log_interval: 50
+  progress_min_interval_seconds: 5.0
+  per_class_log_interval_epochs: 5
+
+# --------------------------------------------------
+# Augmentation / normalization
+# --------------------------------------------------
+augmentation:
+  normalize:
+    mean:
+      - 0.7008
+      - 0.5384
+      - 0.6916
+    std:
+      - 0.2350
+      - 0.2774
+      - 0.2128
+
+  random_resized_crop:
+    scale:
+      - 0.3
+      - 1.0
+    ratio:
+      - 0.75
+      - 1.33
+
+  horizontal_flip: true
+  vertical_flip: true
+
+  color_jitter:
+    enabled: false
+    prob: 0.8
+    brightness: 0.4
+    contrast: 0.4
+    saturation: 0.2
+    hue: 0.1
+
+  grayscale:
+    prob: 0.0
+
+  gaussian_blur:
+    enabled: false
+    global_prob:
+      - 1.0
+      - 0.1
+    local_prob: 0.5
+
+  stain_jitter:
+    enabled: false

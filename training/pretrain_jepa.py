@@ -12,7 +12,6 @@ from training.linear_probe import train_and_eval_linear_probe
 
 import numpy as np
 import torch
-from torch import nn
 import logging
 import sys
 import os
@@ -25,15 +24,9 @@ import pprint
 from tqdm.auto import tqdm
 
 # --
-log_timings = True
 log_freq = 10
 checkpoint_freq = 50
 # --
-
-_GLOBAL_SEED = 0
-np.random.seed(_GLOBAL_SEED)
-torch.manual_seed(_GLOBAL_SEED)
-torch.backends.cudnn.benchmark = True
 
 logging.basicConfig(stream=sys.stdout, level=logging.INFO)
 logger = logging.getLogger()
@@ -46,8 +39,6 @@ def append_epoch_metrics_csv(path: str, row: dict):
         "epoch",
         "train_ssl_loss",
         "val_ssl_loss_nct",
-        "val_ssl_loss_tcga",
-        "val_ssl_loss_combined",
         "probe_macro_f1",
         "probe_balanced_acc",
         "probe_macro_precision",
@@ -253,6 +244,7 @@ def pretrain(args, resume_preempt=False):
 
     if not torch.cuda.is_available():
         device = torch.device('cpu')
+        use_bfloat16 = False
     else:
         device = torch.device('cuda:0')
         torch.cuda.set_device(device)
@@ -295,6 +287,8 @@ def pretrain(args, resume_preempt=False):
     # --------------------------------------------------
     folder = args["logging"]["folder"]
     tag = args["logging"]["write_tag"]
+
+    os.makedirs(folder, exist_ok=True)
 
     dump = os.path.join(folder, 'params-ijepa.yaml')
     with open(dump, 'w') as f:
@@ -349,7 +343,7 @@ def pretrain(args, resume_preempt=False):
     # --------------------------------------------------
     (
         train_loader,
-        ssl_val_loaders,
+        ssl_val_loader,
         probe_train_loader,
         probe_test_loader,
         class_names,
@@ -499,7 +493,7 @@ def pretrain(args, resume_preempt=False):
                     loss = F.smooth_l1_loss(z, h)
                     return loss
                 
-                with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bfloat16):
+                with torch.amp.autocast(autocast_device, dtype=torch.bfloat16, enabled=use_bfloat16):
                     h = forward_target()
                     z = forward_context()
                     loss = loss_fn(z, h)
@@ -596,88 +590,18 @@ def pretrain(args, resume_preempt=False):
         logger.info(f"Epoch {epoch_id} train_ssl_loss={train_ssl_loss:.4f}")
 
         # --------------------------------------------------
-        # SSL validation
+        # SSL validation (held-out NCT split)
         # --------------------------------------------------
-        pretrain_dataset = args["data"].get("pretrain_dataset", "nct_tcga").lower()
+        val_ssl_loss_nct, _ = evaluate_ssl_loss(
+            encoder=encoder,
+            predictor=predictor,
+            target_encoder=target_encoder,
+            loader=ssl_val_loader,
+            device=device,
+            use_bfloat16=use_bfloat16,
+        )
 
-        val_ssl_loss_nct = None
-        val_ssl_loss_tcga = None
-        val_ssl_loss_combined = None
-
-        nct_val_count = 0
-        tcga_val_count = 0
-
-
-        def fmt_loss(x):
-            return "NA" if x is None else f"{x:.4f}"
-
-        if pretrain_dataset == "nct":
-            val_ssl_loss_nct, nct_val_count = evaluate_ssl_loss(
-                encoder=encoder,
-                predictor=predictor,
-                target_encoder=target_encoder,
-                loader=ssl_val_loaders["nct"],
-                device=device,
-                use_bfloat16=use_bfloat16,
-            )
-
-            val_ssl_loss_combined = val_ssl_loss_nct
-
-            logger.info(
-                f"SSL validation | "
-                f"NCT={fmt_loss(val_ssl_loss_nct)}"
-            )
-
-        elif pretrain_dataset == "tcga":
-            val_ssl_loss_tcga, tcga_val_count = evaluate_ssl_loss(
-                encoder=encoder,
-                predictor=predictor,
-                target_encoder=target_encoder,
-                loader=ssl_val_loaders["tcga"],
-                device=device,
-                use_bfloat16=use_bfloat16,
-            )
-
-            val_ssl_loss_combined = val_ssl_loss_tcga
-
-            logger.info(
-                f"SSL validation | "
-                f"TCGA={fmt_loss(val_ssl_loss_tcga)}"
-            )
-
-        elif pretrain_dataset == "nct_tcga":
-            val_ssl_loss_nct, nct_val_count = evaluate_ssl_loss(
-                encoder=encoder,
-                predictor=predictor,
-                target_encoder=target_encoder,
-                loader=ssl_val_loaders["nct"],
-                device=device,
-                use_bfloat16=use_bfloat16,
-            )
-
-            val_ssl_loss_tcga, tcga_val_count = evaluate_ssl_loss(
-                encoder=encoder,
-                predictor=predictor,
-                target_encoder=target_encoder,
-                loader=ssl_val_loaders["tcga"],
-                device=device,
-                use_bfloat16=use_bfloat16,
-            )
-
-            val_ssl_loss_combined = (
-                val_ssl_loss_nct * nct_val_count
-                + val_ssl_loss_tcga * tcga_val_count
-            ) / max(nct_val_count + tcga_val_count, 1)
-
-            logger.info(
-                f"SSL validation | "
-                f"NCT={fmt_loss(val_ssl_loss_nct)} | "
-                f"TCGA={fmt_loss(val_ssl_loss_tcga)} | "
-                f"combined={fmt_loss(val_ssl_loss_combined)}"
-            )
-
-        else:
-            raise ValueError(f"Unknown pretrain_dataset: {pretrain_dataset}")
+        logger.info(f"SSL validation | NCT={val_ssl_loss_nct:.4f}")
 
         # --------------------------------------------------
         # Periodic linear probe
@@ -727,28 +651,9 @@ def pretrain(args, resume_preempt=False):
         epoch_metrics = {
             "epoch": epoch_id,
             "train_ssl_loss": train_ssl_loss,
+            "val_ssl_loss_nct": val_ssl_loss_nct,
             **probe_result,
         }
-
-        if pretrain_dataset == "nct":
-            epoch_metrics.update({
-                "val_ssl_loss_nct": val_ssl_loss_nct,
-            })
-
-        elif pretrain_dataset == "tcga":
-            epoch_metrics.update({
-                "val_ssl_loss_tcga": val_ssl_loss_tcga,
-            })
-
-        elif pretrain_dataset == "nct_tcga":
-            epoch_metrics.update({
-                "val_ssl_loss_nct": val_ssl_loss_nct,
-                "val_ssl_loss_tcga": val_ssl_loss_tcga,
-                "val_ssl_loss_combined": val_ssl_loss_combined,
-            })
-
-        else:
-            raise ValueError(f"Unknown pretrain_dataset: {pretrain_dataset}")
 
         append_epoch_metrics_csv(epoch_log_file, epoch_metrics)
 

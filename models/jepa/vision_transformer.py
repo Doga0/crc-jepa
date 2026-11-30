@@ -47,19 +47,6 @@ def get_2d_sincos_pos_embed_from_grid(embed_dim, grid):
     return emb
 
 
-def get_1d_sincos_pos_embed(embed_dim, grid_size, cls_token=False):
-    """
-    grid_size: int of the grid length
-    return:
-    pos_embed: [grid_size, embed_dim] or [1+grid_size, embed_dim] (w/ or w/o cls_token)
-    """
-    grid = np.arange(grid_size, dtype=float)
-    pos_embed = get_1d_sincos_pos_embed_from_grid(embed_dim, grid)
-    if cls_token:
-        pos_embed = np.concatenate([np.zeros([1, embed_dim]), pos_embed], axis=0)
-    return pos_embed
-
-
 def get_1d_sincos_pos_embed_from_grid(embed_dim, pos):
     """
     embed_dim: output dimension for each position
@@ -186,34 +173,6 @@ class PatchEmbed(nn.Module):
         B, C, H, W = x.shape
         x = self.proj(x).flatten(2).transpose(1, 2)
         return x
-
-
-class ConvEmbed(nn.Module):
-    """
-    3x3 Convolution stems for ViT following ViTC models
-    """
-
-    def __init__(self, channels, strides, img_size=224, in_chans=3, batch_norm=True):
-        super().__init__()
-        # Build the stems
-        stem = []
-        channels = [in_chans] + channels
-        for i in range(len(channels) - 2):
-            stem += [nn.Conv2d(channels[i], channels[i+1], kernel_size=3,
-                               stride=strides[i], padding=1, bias=(not batch_norm))]
-            if batch_norm:
-                stem += [nn.BatchNorm2d(channels[i+1])]
-            stem += [nn.ReLU(inplace=True)]
-        stem += [nn.Conv2d(channels[-2], channels[-1], kernel_size=1, stride=strides[-1])]
-        self.stem = nn.Sequential(*stem)
-
-        # Comptute the number of patches
-        stride_prod = int(np.prod(strides))
-        self.num_patches = (img_size[0] // stride_prod)**2
-
-    def forward(self, x):
-        p = self.stem(x)
-        return p.flatten(2).transpose(1, 2)
 
 
 class VisionTransformerPredictor(nn.Module):

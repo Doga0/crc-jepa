@@ -1,0 +1,10 @@
+# Pinned dependencies. Install a CUDA build of torch/torchvision for GPU training,
+# e.g. pip install -r requirements.txt --extra-index-url https://download.pytorch.org/whl/cu128
+torch==2.11.0
+torchvision==0.26.0
+numpy==2.4.4
+PyYAML==6.0.3
+datasets==4.8.5
+pillow==12.2.0
+tqdm==4.67.3
+matplotlib==3.10.9
