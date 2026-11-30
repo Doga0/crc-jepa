@@ -5,21 +5,19 @@ import json
 import logging
 import os
 import sys
-from pathlib import Path
-from typing import Any, Dict, Optional, Sequence, Tuple
+from typing import Any, Dict, Optional, Sequence
 
 import numpy as np
 import torch
 from torch import nn
 from torch.utils.data import DataLoader
 from tqdm.auto import tqdm
-from datasets import load_dataset
-import torchvision.models as tv_models
 
 from training.transforms import build_ssl_transform
 from dataset.crc_loader import (
     HFLabeledImageDataset,
     infer_class_names,
+    load_hf_split,
     load_or_create_nct_ssl_split,
 )
 
@@ -364,77 +362,21 @@ def log_per_class_metrics(
 # --------------------------------------------------
 # Early stopping
 # --------------------------------------------------
-def _resolve_method_patience(
-    patience_cfg: Any,
-    method: str,
-) -> Optional[int]:
-    """
-    Reads patience either as a scalar or as a method-specific dictionary.
-
-    Supported examples:
-        finetune:
-          early_stopping:
-            patience:
-              jepa: 10
-              dino: 10
-              resnet50: 20
-              vit: 30
-
-        finetune:
-          early_stop_patience: 10
-    """
-
-    if patience_cfg is None:
-        return None
-
-    if isinstance(patience_cfg, dict):
-        aliases = [method]
-
-        if method == "vit_supervised":
-            aliases.append("vit")
-
-        aliases.append("default")
-
-        for key in aliases:
-            if key in patience_cfg and patience_cfg[key] is not None:
-                return int(patience_cfg[key])
-
-        return None
-
-    return int(patience_cfg)
-
-
 def get_early_stopping_config(
     cfg: Dict[str, Any],
     method: str,
 ) -> Dict[str, Any]:
     """
-    Builds early-stopping config from YAML.
+    Builds early-stopping config from the model-specific YAML file.
 
-    Preferred YAML format:
+    Expected YAML format in each model config file:
         finetune:
           early_stopping:
             enabled: true
             monitor: val_macro_f1
             mode: max
             min_delta: 0.0
-            patience:
-              jepa: 10
-              dino: 10
-              resnet50: 20
-              vit: 30
-
-    Backward-compatible YAML format:
-        finetune:
-          early_stop_enabled: true
-          early_stop_metric: val_macro_f1
-          early_stop_mode: max
-          early_stop_min_delta: 0.0
-          early_stop_patience:
-            jepa: 10
-            dino: 10
-            resnet50: 20
-            vit: 30
+            patience: 10
     """
 
     ft_cfg = cfg.get("finetune", {})
@@ -443,15 +385,20 @@ def get_early_stopping_config(
     if es_cfg is None:
         es_cfg = {}
 
-    patience_cfg = es_cfg.get(
+    # Preferred location: finetune.early_stopping.patience
+    # Backward-compatible fallback: finetune.early_stop_patience
+    patience = es_cfg.get(
         "patience",
         ft_cfg.get("early_stop_patience", None),
     )
 
-    patience = _resolve_method_patience(
-        patience_cfg=patience_cfg,
-        method=method,
-    )
+    if isinstance(patience, dict):
+        raise ValueError(
+            "early_stopping.patience must be a scalar integer in each "
+            "model-specific YAML file. For example: "
+            "finetune: {early_stopping: {patience: 10}}. "
+            "Do not use method-specific patience dictionaries here."
+        )
 
     enabled = bool(
         es_cfg.get(
@@ -792,13 +739,12 @@ def build_finetune_loaders(cfg):
     data_cfg = cfg["data"]
     ft_cfg = cfg["finetune"]
 
-    nct_dataset_name = data_cfg.get("nct_hf_dataset", "1aurent/NCT-CRC-HE")
-    nct_split_name = data_cfg.get("nct_hf_split", "NCT_CRC_HE_100K")
-
-    nct_full = load_dataset(
-        nct_dataset_name,
-        split=nct_split_name,
-        cache_dir=data_cfg.get("cache_dir", None),
+    nct_full = load_hf_split(
+        data_cfg,
+        dataset_key="nct_hf_dataset",
+        split_key="nct_hf_split",
+        revision_key="nct_hf_revision",
+        default_split="NCT_CRC_HE_100K",
     )
 
     class_names = infer_class_names(
@@ -845,10 +791,12 @@ def build_finetune_loaders(cfg):
         class_names=class_names,
     )
 
-    crc_val = load_dataset(
-        data_cfg.get("crc_val_hf_dataset", "1aurent/NCT-CRC-HE"),
-        split=data_cfg.get("crc_val_hf_split", "CRC_VAL_HE_7K"),
-        cache_dir=data_cfg.get("cache_dir", None),
+    crc_val = load_hf_split(
+        data_cfg,
+        dataset_key="crc_val_hf_dataset",
+        split_key="crc_val_hf_split",
+        revision_key="crc_val_hf_revision",
+        default_split="CRC_VAL_HE_7K",
     )
 
     test_dataset = HFLabeledImageDataset(
@@ -914,6 +862,8 @@ def run_one_epoch(
     train: bool,
     desc: str,
     class_names: Optional[Sequence[str]] = None,
+    batch_log_interval: int = 50,
+    progress_min_interval_seconds: float = 5.0,
 ):
     if train:
         model.train()
@@ -922,20 +872,25 @@ def run_one_epoch(
 
     total_loss = 0.0
     total = 0
+    correct = 0
 
     all_preds = []
     all_labels = []
 
     autocast_device = "cuda" if device.type == "cuda" else "cpu"
 
+    batch_log_interval = max(int(batch_log_interval), 1)
+    num_batches = len(loader) if hasattr(loader, "__len__") else None
+
     pbar = tqdm(
         loader,
         desc=desc,
         dynamic_ncols=True,
         leave=False,
+        mininterval=max(float(progress_min_interval_seconds), 0.0),
     )
 
-    for batch in pbar:
+    for batch_idx, batch in enumerate(pbar, start=1):
         imgs = batch["image"].to(device, non_blocking=True)
         labels = batch["label"].to(device, non_blocking=True)
 
@@ -959,23 +914,27 @@ def run_one_epoch(
 
         total_loss += loss.detach().item() * bs
         total += bs
+        correct += int(preds.eq(labels).sum().item())
 
         all_preds.append(preds.detach().cpu())
         all_labels.append(labels.detach().cpu())
 
-        running_loss = total_loss / max(total, 1)
-        running_acc = (
-            torch.cat(all_preds).eq(torch.cat(all_labels)).float().mean().item()
-            if len(all_preds) > 0
-            else 0.0
+        should_log_batch = (
+            batch_idx == 1
+            or batch_idx % batch_log_interval == 0
+            or (num_batches is not None and batch_idx == num_batches)
         )
 
-        pbar.set_postfix(
-            {
-                "loss": f"{running_loss:.4f}",
-                "acc": f"{running_acc:.4f}",
-            }
-        )
+        if should_log_batch:
+            running_loss = total_loss / max(total, 1)
+            running_acc = correct / max(total, 1)
+
+            pbar.set_postfix(
+                {
+                    "loss": f"{running_loss:.4f}",
+                    "acc": f"{running_acc:.4f}",
+                }
+            )
 
     all_preds = torch.cat(all_preds)
     all_labels = torch.cat(all_labels)
@@ -995,6 +954,15 @@ def run_one_epoch(
 def finetune(cfg):
     method = cfg.get("meta", {}).get("method", "jepa").lower()
     use_bfloat16 = cfg.get("meta", {}).get("use_bfloat16", True)
+    log_cfg = cfg.get("logging", {})
+    batch_log_interval = max(int(log_cfg.get("batch_log_interval", 50)), 1)
+    progress_min_interval_seconds = max(
+        float(log_cfg.get("progress_min_interval_seconds", 5.0)),
+        0.0,
+    )
+    per_class_log_interval_epochs = int(
+        log_cfg.get("per_class_log_interval_epochs", 5)
+    )
 
     if not torch.cuda.is_available():
         device = torch.device("cpu")
@@ -1065,6 +1033,13 @@ def finetune(cfg):
         f"patience={early_stop_cfg['patience']}"
     )
 
+    logger.info(
+        "Fine-tune logging | "
+        f"batch_log_interval={batch_log_interval} | "
+        f"progress_min_interval_seconds={progress_min_interval_seconds} | "
+        f"per_class_log_interval_epochs={per_class_log_interval_epochs}"
+    )
+
     best_val_macro_f1 = -1.0
     best_test_macro_f1 = -1.0
 
@@ -1096,6 +1071,8 @@ def finetune(cfg):
             train=True,
             desc=f"Fine-tune train {epoch_id}/{epochs}",
             class_names=class_names,
+            batch_log_interval=batch_log_interval,
+            progress_min_interval_seconds=progress_min_interval_seconds,
         )
 
         val_metrics = run_one_epoch(
@@ -1108,6 +1085,8 @@ def finetune(cfg):
             train=False,
             desc=f"Fine-tune val {epoch_id}/{epochs}",
             class_names=class_names,
+            batch_log_interval=batch_log_interval,
+            progress_min_interval_seconds=progress_min_interval_seconds,
         )
 
         test_metrics = run_one_epoch(
@@ -1120,6 +1099,8 @@ def finetune(cfg):
             train=False,
             desc=f"Fine-tune test {epoch_id}/{epochs}",
             class_names=class_names,
+            batch_log_interval=batch_log_interval,
+            progress_min_interval_seconds=progress_min_interval_seconds,
         )
 
         if scheduler is not None:
@@ -1204,8 +1185,18 @@ def finetune(cfg):
             f"test_bal_acc={row['test_balanced_acc']:.4f}"
         )
 
-        log_per_class_metrics("val", val_metrics, logger)
-        log_per_class_metrics("test", test_metrics, logger)
+        should_log_per_class = (
+            per_class_log_interval_epochs > 0
+            and (
+                epoch_id % per_class_log_interval_epochs == 0
+                or epoch_id == epochs
+                or early_stop_will_trigger
+            )
+        )
+
+        if should_log_per_class:
+            log_per_class_metrics("val", val_metrics, logger)
+            log_per_class_metrics("test", test_metrics, logger)
 
         metrics_by_split = {
             "train": train_metrics,

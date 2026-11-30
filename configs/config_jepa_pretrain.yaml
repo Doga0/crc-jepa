@@ -26,15 +26,6 @@ data:
   num_classes: 9
 
   # --------------------------------------------------
-  # Pretraining dataset selection
-  # Options:
-  #   nct
-  #   tcga
-  #   nct_tcga
-  # --------------------------------------------------
-  pretrain_dataset: nct
-
-  # --------------------------------------------------
   # NCT-CRC-HE from Hugging Face
   # Available splits:
   #   NCT_CRC_HE_100K
@@ -43,6 +34,7 @@ data:
   # --------------------------------------------------
   nct_hf_dataset: 1aurent/NCT-CRC-HE
   nct_hf_split: NCT_CRC_HE_100K
+  nct_hf_revision: 97765ecb14bf11ce7bb8779a1097d187844a67cb
 
   nct_ssl_val_size: 10000
   nct_ssl_val_ratio: 0.1
@@ -50,19 +42,11 @@ data:
   nct_ssl_split_json: splits/nct_ssl_split.json
 
   # --------------------------------------------------
-  # TCGA local SSL patches
-  # --------------------------------------------------
-  tcga_root_path: /content/drive/MyDrive/crc-jepa/tcga-dataset/patches
-  tcga_group_level: patient
-  tcga_ssl_val_ratio: 0.0625
-  tcga_ssl_split_seed: 42
-  tcga_ssl_split_json: splits/tcga_ssl_split.json
-
-  # --------------------------------------------------
   # External test for linear probe
   # --------------------------------------------------
   crc_val_hf_dataset: 1aurent/NCT-CRC-HE
   crc_val_hf_split: CRC_VAL_HE_7K
+  crc_val_hf_revision: 97765ecb14bf11ce7bb8779a1097d187844a67cb
 linear_probe:
   enabled: true
   every_n_epochs: 10
@@ -75,7 +59,7 @@ linear_probe:
   max_train_samples: null
   seed: 42
 logging:
-  folder: /content/drive/MyDrive/crc-jepa/codes/logs 
+  folder: logs/pretrain_jepa
   write_tag: jepa
 mask:
   allow_overlap: false
@@ -93,8 +77,9 @@ mask:
   - 0.15
   - 0.2
 meta:
+  seed: 0
+  deterministic: false
   method: jepa
-  copy_data: false
   load_checkpoint: false
   model_name: vit_small
   pred_depth: 12

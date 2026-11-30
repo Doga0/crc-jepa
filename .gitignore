@@ -2,7 +2,13 @@
 __pycache__/
 *.py[codz]
 *$py.class
-logs
+
+# Experiment outputs (checkpoints, CSV/JSON metrics, logs)
+logs/
+# Train/val split index file; regenerated deterministically from data.nct_ssl_split_seed
+splits/
+# Local report drafts
+*.docx
 # C extensions
 *.so
 
@@ -216,3 +222,6 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Project report (kept local, not versioned)
+report.docx

@@ -20,6 +20,7 @@ data:
 
   nct_hf_dataset: 1aurent/NCT-CRC-HE
   nct_hf_split: NCT_CRC_HE_100K
+  nct_hf_revision: 97765ecb14bf11ce7bb8779a1097d187844a67cb
 
   nct_ssl_val_size: 10000
   nct_ssl_val_ratio: 0.1
@@ -28,23 +29,34 @@ data:
 
   crc_val_hf_dataset: 1aurent/NCT-CRC-HE
   crc_val_hf_split: CRC_VAL_HE_7K
+  crc_val_hf_revision: 97765ecb14bf11ce7bb8779a1097d187844a67cb
 
 mask:
   patch_size: 16
 
 meta:
+  seed: 42
+  deterministic: false
   method: dino
   model_name: vit_small
   use_bfloat16: true
 
 logging:
-  folder: /content/drive/MyDrive/crc-jepa/codes/logs
+  folder: logs/finetune_dino
   write_tag: dino
 
 finetune:
-  checkpoint: /content/drive/MyDrive/crc-jepa/codes/logs/dino_pretrain_v1/dino-latest.pt
+  checkpoint: logs/pretrain_dino/dino-latest.pt
 
-  epochs: 30
+  epochs: 50
+
+  early_stopping:
+    enabled: true
+    monitor: val_macro_f1
+    mode: max
+    min_delta: 0.0
+    patience: 10
+    
   batch_size: 512
 
   backbone_lr: 0.00001

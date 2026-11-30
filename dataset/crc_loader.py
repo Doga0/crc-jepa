@@ -8,11 +8,29 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 from PIL import Image
 
 from datasets import load_dataset
-from torch.utils.data import Dataset, DataLoader, ConcatDataset, Subset
+from torch.utils.data import Dataset, DataLoader, Subset
 import torch
 
 from training.transforms import build_ssl_transform
-from dataset.utils.tcga import TCGACRCPatches
+
+
+def load_hf_split(data_cfg: Dict[str, Any], dataset_key: str, split_key: str, revision_key: str,
+                  default_split: str):
+    """
+    Loads one split of a Hugging Face dataset described in the ``data`` config.
+
+    ``data.<revision_key>`` (optional) pins the dataset to an exact Hub commit so
+    that the sample order -- and therefore the seeded train/val split -- cannot
+    change if the dataset repository is updated.
+    """
+
+    return load_dataset(
+        data_cfg.get(dataset_key, "1aurent/NCT-CRC-HE"),
+        split=data_cfg.get(split_key, default_split),
+        revision=data_cfg.get(revision_key, None),
+        cache_dir=data_cfg.get("cache_dir", None),
+    )
+
 
 def dino_collate_fn(batch):
     """
@@ -360,23 +378,6 @@ def _maybe_limit_ssl_dataset(dataset, max_samples):
 
     return Subset(dataset, list(range(max_samples)))
 
-def _dataset_summary(dataset):
-    """
-    Safely summarizes normal datasets and Subset-wrapped datasets.
-    """
-    if hasattr(dataset, "summary"):
-        return dataset.summary()
-
-    if isinstance(dataset, Subset):
-        base_dataset = dataset.dataset
-        if hasattr(base_dataset, "summary"):
-            return {
-                "subset_len": len(dataset),
-                "base_summary": base_dataset.summary(),
-            }
-
-    return len(dataset)
-
 def make_crc_ssl_and_probe_loaders(
     args,
     collator=None,
@@ -387,14 +388,8 @@ def make_crc_ssl_and_probe_loaders(
     """
     Unified JEPA / DINO dataloader builder.
 
-    SSL train:
-        NCT_SSL_train
-        TCGA_SSL_train
-        or NCT_SSL_train + TCGA_SSL_train
-
-    SSL validation:
-        NCT_SSL_val
-        TCGA_SSL_val
+    SSL train:      NCT-CRC-HE-100K train split (labels ignored)
+    SSL validation: NCT-CRC-HE-100K held-out split (labels ignored)
 
     Linear probe:
         Train: NCT labeled train
@@ -445,20 +440,12 @@ def make_crc_ssl_and_probe_loaders(
     # --------------------------------------------------
     # NCT SSL split
     # --------------------------------------------------
-    nct_hf_name = args["data"].get(
-        "nct_hf_dataset",
-        "1aurent/NCT-CRC-HE",
-    )
-
-    nct_hf_split = args["data"].get(
-        "nct_hf_split",
-        "NCT_CRC_HE_100K",
-    )
-
-    nct_full = load_dataset(
-        nct_hf_name,
-        split=nct_hf_split,
-        cache_dir=args["data"].get("cache_dir", None),
+    nct_full = load_hf_split(
+        args["data"],
+        dataset_key="nct_hf_dataset",
+        split_key="nct_hf_split",
+        revision_key="nct_hf_revision",
+        default_split="NCT_CRC_HE_100K",
     )
 
     nct_ssl_split = load_or_create_nct_ssl_split(
@@ -485,79 +472,12 @@ def make_crc_ssl_and_probe_loaders(
     )
 
     # --------------------------------------------------
-    # TCGA SSL split
+    # Optional SSL train limit (debugging / quick runs)
     # --------------------------------------------------
-    tcga_root_path = args["data"].get(
-        "tcga_root_path",
-        "/content/drive/MyDrive/crc-jepa/tcga-dataset/patches",
-    )
-
-    tcga_ssl_train = TCGACRCPatches(
-        root_dir=tcga_root_path,
-        split="train",
-        transform=ssl_train_transform,
-        val_ratio=args["data"].get("tcga_ssl_val_ratio", 0.1),
-        seed=args["data"].get("tcga_ssl_split_seed", 42),
-        group_level=args["data"].get("tcga_group_level", "patient"),
-        split_json=args["data"].get(
-            "tcga_ssl_split_json",
-            "splits/tcga_ssl_split.json",
-        ),
-    )
-
-    tcga_ssl_val = TCGACRCPatches(
-        root_dir=tcga_root_path,
-        split="val",
-        transform=ssl_val_transform,
-        val_ratio=args["data"].get("tcga_ssl_val_ratio", 0.1),
-        seed=args["data"].get("tcga_ssl_split_seed", 42),
-        group_level=args["data"].get("tcga_group_level", "patient"),
-        split_json=args["data"].get(
-            "tcga_ssl_split_json",
-            "splits/tcga_ssl_split.json",
-        ),
-    )
-
-    # --------------------------------------------------
-    # Optional SSL train limits
-    # --------------------------------------------------
-    nct_ssl_train = _maybe_limit_ssl_dataset(
+    ssl_train_dataset = _maybe_limit_ssl_dataset(
         nct_ssl_train,
         max_samples=args["data"].get("max_nct_ssl_train_samples", None),
     )
-
-    tcga_ssl_train = _maybe_limit_ssl_dataset(
-        tcga_ssl_train,
-        max_samples=args["data"].get("max_tcga_ssl_train_samples", None),
-    )
-
-    # --------------------------------------------------
-    # Select SSL train dataset
-    # --------------------------------------------------
-    pretrain_dataset = args["data"].get(
-        "pretrain_dataset",
-        "nct_tcga",
-    ).lower()
-
-    if pretrain_dataset == "nct":
-        ssl_train_dataset = nct_ssl_train
-
-    elif pretrain_dataset == "tcga":
-        ssl_train_dataset = tcga_ssl_train
-
-    elif pretrain_dataset == "nct_tcga":
-        ssl_train_dataset = ConcatDataset(
-            [
-                nct_ssl_train,
-                tcga_ssl_train,
-            ]
-        )
-
-    else:
-        raise ValueError(
-            "data.pretrain_dataset must be one of: "
-            "'nct', 'tcga', 'nct_tcga'"
-        )
 
     # --------------------------------------------------
     # SSL train loader
@@ -573,9 +493,9 @@ def make_crc_ssl_and_probe_loaders(
     )
 
     # --------------------------------------------------
-    # SSL validation loaders
+    # SSL validation loader
     # --------------------------------------------------
-    ssl_val_loader_nct = DataLoader(
+    ssl_val_loader = DataLoader(
         nct_ssl_val,
         batch_size=batch_size,
         shuffle=False,
@@ -584,21 +504,6 @@ def make_crc_ssl_and_probe_loaders(
         drop_last=False,
         collate_fn=ssl_collate_fn,
     )
-
-    ssl_val_loader_tcga = DataLoader(
-        tcga_ssl_val,
-        batch_size=batch_size,
-        shuffle=False,
-        num_workers=num_workers,
-        pin_memory=pin_mem,
-        drop_last=False,
-        collate_fn=ssl_collate_fn,
-    )
-
-    ssl_val_loaders = {
-        "nct": ssl_val_loader_nct,
-        "tcga": ssl_val_loader_tcga,
-    }
 
     # --------------------------------------------------
     # Linear probe datasets
@@ -640,16 +545,12 @@ def make_crc_ssl_and_probe_loaders(
         class_names=class_names,
     )
 
-    crc_val = load_dataset(
-        args["data"].get(
-            "crc_val_hf_dataset",
-            "1aurent/NCT-CRC-HE",
-        ),
-        split=args["data"].get(
-            "crc_val_hf_split",
-            "CRC_VAL_HE_7K",
-        ),
-        cache_dir=args["data"].get("cache_dir", None),
+    crc_val = load_hf_split(
+        args["data"],
+        dataset_key="crc_val_hf_dataset",
+        split_key="crc_val_hf_split",
+        revision_key="crc_val_hf_revision",
+        default_split="CRC_VAL_HE_7K",
     )
 
     probe_test_dataset = HFLabeledImageDataset(
@@ -689,11 +590,8 @@ def make_crc_ssl_and_probe_loaders(
     # --------------------------------------------------
     summaries = {
         "method": method,
-        "pretrain_dataset": pretrain_dataset,
-        "nct_ssl_train": _dataset_summary(nct_ssl_train),
-        "nct_ssl_val": _dataset_summary(nct_ssl_val),
-        "tcga_ssl_train": _dataset_summary(tcga_ssl_train),
-        "tcga_ssl_val": _dataset_summary(tcga_ssl_val),
+        "nct_ssl_train": len(nct_ssl_train),
+        "nct_ssl_val": len(nct_ssl_val),
         "ssl_train_total": len(ssl_train_dataset),
         "probe_train": len(probe_train_dataset),
         "probe_test_crc_val": len(probe_test_dataset),
@@ -702,7 +600,7 @@ def make_crc_ssl_and_probe_loaders(
 
     return (
         ssl_train_loader,
-        ssl_val_loaders,
+        ssl_val_loader,
         probe_train_loader,
         probe_test_loader,
         class_names,
