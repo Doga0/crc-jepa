@@ -74,7 +74,6 @@ Other notes:
 
 - Fine-tuning evaluates the test set every epoch, and the code saves a `best-test` checkpoint for monitoring. The reported numbers use **best-validation** selection.
 - The NCT train/val split is at patch level, not patient level (see [data.md](data.md)), so validation scores are optimistic. CRC-VAL-HE-7K is the only patient-disjoint evaluation.
-- Table 4 of the report (best model per class) has no row for TUM.
 
 ## Changes made for reproducibility
 

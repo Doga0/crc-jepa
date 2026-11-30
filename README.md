@@ -17,7 +17,7 @@ The 9 classes are: adipose (ADI), background (BACK), debris (DEB), lymphocytes (
 - **Linear probe (frozen encoders):** DINO learns more linearly separable features than I-JEPA (0.799 vs. 0.772 accuracy, 0.768 vs. 0.727 macro F1).
 - **Fine-tuning:** the supervised ViT reaches the highest external test **accuracy** (0.8263), but **DINO** gives the best **class-balanced** performance (macro F1 0.8004, balanced accuracy 0.8189).
 - **Internal validation overestimates generalization:** every model reaches 0.98–1.00 on the NCT validation split but only 0.81–0.83 accuracy on CRC-VAL-HE-7K.
-- **No single model wins every class:** ResNet50 is best for ADI and MUS, I-JEPA for BACK and NORM, and DINO for DEB, LYM, MUC and STR.
+- **No single model wins every class:** ResNet50 is best for ADI, MUS and TUM, I-JEPA for BACK and NORM, and DINO for DEB, LYM, MUC and STR.
 
 ## Results
 

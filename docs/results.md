@@ -76,8 +76,9 @@ Per-class accuracy is one-vs-rest accuracy.
 | MUS  | ResNet50 | 0.5973 | 0.7416 | 0.6616 | 0.9375 |
 | NORM | I-JEPA   | 0.8426 | 0.6721 | 0.7477 | 0.9532 |
 | STR  | DINO     | 0.7765 | 0.4703 | 0.5858 | 0.9610 |
+| TUM  | ResNet50 | 0.8338 | 0.9562 | 0.8908 | –      |
 
-The report does not include a row for TUM.
+The report gives no one-vs-rest accuracy for TUM.
 
 ## 3. Discussion
 
@@ -89,7 +90,7 @@ The report does not include a row for TUM.
 
 **Validation vs. external test.** Every model scores 0.98–1.00 on the NCT validation split and only 0.81–0.83 accuracy on CRC-VAL-HE-7K. The validation split is patch-level and comes from the same source as training. The external set differs in patients and possibly in staining, acquisition and dataset-specific artifacts. Internal validation clearly overestimates real generalization, so external testing is essential.
 
-**No universal winner.** Different models are best on different classes: ResNet50 on ADI and MUS, I-JEPA on BACK and NORM, and DINO on DEB, LYM, MUC and STR. Convolutional features may suit texture-dominated tissue, while SSL ViT features may capture more contextual patterns. This suggests ensembles could help.
+**No universal winner.** Different models are best on different classes: ResNet50 on ADI, MUS and TUM, I-JEPA on BACK and NORM, and DINO on DEB, LYM, MUC and STR. Convolutional features may suit texture-dominated tissue, while SSL ViT features may capture more contextual patterns. This suggests ensembles could help.
 
 ## 4. Conclusion and future work
 
